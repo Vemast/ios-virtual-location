@@ -1,0 +1,65 @@
+name: Build PinLock IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+
+      - name: Run Rust unit tests
+        working-directory: rust-core
+        run: cargo test
+
+      - name: Build Rust static library for iOS
+        working-directory: rust-core
+        run: cargo build --release --target aarch64-apple-ios
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project ios-app/PinLock.xcodeproj \
+            -scheme PinLock \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/PinLock.app dist/Payload/
+          cd dist && zip -r -q PinLock.ipa Payload
+
+      - name: Upload PinLock.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PinLock-ipa
+          path: dist/PinLock.ipa
+          retention-days: 30

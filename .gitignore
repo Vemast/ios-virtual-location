@@ -1,0 +1,30 @@
+# Sensitive / user-specific files (never commit!)
+*.mobiledevicepairing
+*.p12
+*.mobileprovision
+*.cer
+*.key
+*.conf
+.env
+wg_keys.json
+
+# Rust build artifacts
+rust-core/target/
+rust-core/Cargo.lock
+
+# Xcode / iOS build artifacts
+ios-app/PinLock.xcodeproj/
+ios-app/build/
+build/
+dist/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
