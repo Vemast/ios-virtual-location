@@ -506,7 +506,7 @@ async fn connect_location_client(
     shared: Arc<Mutex<SharedState>>,
     lat: f64,
     lng: f64,
-) -> Result<RemoteServerClient<Box<dyn ReadWrite>>, String> {
+) -> Result<(idevice::tcp::handle::AdapterHandle, RemoteServerClient<Box<dyn ReadWrite + 'static>>), String> {
     let provider = load_provider(&data_dir, &cfg)?;
 
     update_status(
@@ -565,20 +565,25 @@ async fn connect_location_client(
         .map_err(|_| "Timed out during RSD handshake".to_string())?
         .map_err(|e| format!("RSD handshake failed: {e}"))?;
 
-    let mut remote = timeout(
-        Duration::from_secs(10),
-        handshake.connect::<RemoteServerClient<Box<dyn ReadWrite>>>(&mut handle),
-    )
-    .await
-    .map_err(|_| "Timed out opening dtservicehub".to_string())?
-    .map_err(|e| format!("dtservicehub connect failed: {e}"))?;
+    let dt_port = handshake
+        .services
+        .get("com.apple.instruments.dtservicehub")
+        .map(|s| s.port)
+        .ok_or_else(|| {
+            "com.apple.instruments.dtservicehub not found in RSD services (ensure Personalized DDI is mounted)".to_string()
+        })?;
+    let dt_stream = timeout(Duration::from_secs(10), handle.connect(dt_port))
+        .await
+        .map_err(|_| "Timed out opening dtservicehub".to_string())?
+        .map_err(|e| format!("dtservicehub connect failed: {e}"))?;
+    let mut remote = RemoteServerClient::new(dt_stream);
 
     send_dtx_handshake(&mut remote).await;
 
-    Ok(remote)
+    Ok((handle, remote))
 }
 
-async fn send_dtx_handshake(remote: &mut RemoteServerClient<Box<dyn ReadWrite>>) {
+async fn send_dtx_handshake(remote: &mut RemoteServerClient<Box<dyn ReadWrite + 'static>>) {
     let mut caps = plist::Dictionary::new();
     caps.insert(
         "com.apple.private.DTXBlockCompression".into(),
@@ -608,7 +613,7 @@ async fn run_location_session(
 ) -> SessionOutcome {
     let (mut cur_lat, mut cur_lng) = initial_target;
 
-    let mut remote = match connect_location_client(
+    let (_adapter_handle, mut remote) = match connect_location_client(
         data_dir,
         cfg,
         shared.clone(),
@@ -745,10 +750,16 @@ async fn one_shot_clear(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), S
         .map_err(|_| "timeout".to_string())?
         .map_err(|e| format!("{e}"))?;
     let mut handshake = RsdHandshake::new(rsd_stream).await.map_err(|e| format!("{e}"))?;
-    let mut remote = handshake
-        .connect::<RemoteServerClient<Box<dyn ReadWrite>>>(&mut handle)
+    let dt_port = handshake
+        .services
+        .get("com.apple.instruments.dtservicehub")
+        .map(|s| s.port)
+        .ok_or_else(|| "dtservicehub not found".to_string())?;
+    let dt_stream = timeout(Duration::from_secs(5), handle.connect(dt_port))
         .await
+        .map_err(|_| "timeout".to_string())?
         .map_err(|e| format!("{e}"))?;
+    let mut remote = RemoteServerClient::new(dt_stream);
     send_dtx_handshake(&mut remote).await;
     let mut loc_sim = LocationSimulationClient::new(&mut remote)
         .await
