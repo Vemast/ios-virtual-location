@@ -68,7 +68,7 @@ struct MapPinView: View {
             if reduceMotion {
                 appeared = true
             } else {
-                withAnimation(PinLockDesign.snappyAnimation) {
+                withAnimation(.snappy(duration: 0.18, extraBounce: 0.08)) {
                     appeared = true
                 }
             }

@@ -202,7 +202,8 @@ final class PinLockStore {
 
         let statusJson = takeRustString(pinlock_get_status_json())
         if let data = statusJson.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(EngineStatusPayload.self, from: data)
+           let decoded = try? JSONDecoder().decode(EngineStatusPayload.self, from: data),
+           status != decoded
         {
             status = decoded
             let keepAliveStates: Set<String> = [
@@ -237,10 +238,16 @@ final class PinLockStore {
 
         let logsJson = takeRustString(pinlock_get_logs_json())
         if let data = logsJson.data(using: .utf8),
-           let decodedLogs = try? JSONDecoder().decode([String].self, from: data)
+           let decodedLogs = try? JSONDecoder().decode([String].self, from: data),
+           logs != decodedLogs
         {
             logs = decodedLogs
         }
+    }
+
+    func cancelPendingGeocode() {
+        geocodeTask?.cancel()
+        geocodeTask = nil
     }
 
     func resolvePlaceName(for coord: CLLocationCoordinate2D, knownName: String? = nil) {
@@ -253,7 +260,7 @@ final class PinLockStore {
         guard isOnline else { return }
 
         geocodeTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
             let location = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
             let name: String?
@@ -500,6 +507,12 @@ final class PinLockStore {
     private func wireCallbacks() {
         keepAlive.onCoordinateUpdate = { [weak self] coord in
             guard let self else { return }
+            if let prev = self.liveCoordinate,
+               abs(prev.latitude - coord.latitude) < 0.00001,
+               abs(prev.longitude - coord.longitude) < 0.00001
+            {
+                return
+            }
             self.liveCoordinate = coord
             self.liveCoordinateVersion += 1
         }

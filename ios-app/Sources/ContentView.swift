@@ -20,8 +20,12 @@ struct ContentView: View {
     @State private var hasSearchedWithNoResults = false
 
     @State private var pendingTapTask: Task<Void, Never>?
+    @State private var cameraIdleTask: Task<Void, Never>?
+    @State private var isCameraMoving = false
     @State private var lastTapTimestamp: Date = .distantPast
-    @State private var suppressTapUntil: Date = .distantPast
+    @State private var lastCommittedTapTime: Date = .distantPast
+    @State private var previousSelectedCoord: CLLocationCoordinate2D?
+    @State private var previousPlaceName: String?
 
     @State private var activeSheet: ActiveSheet?
     @State private var showSaveFavoriteAlert = false
@@ -214,10 +218,24 @@ struct ContentView: View {
             }
             .onMapCameraChange(frequency: .continuous) { context in
                 visibleRegion = context.region
-                // Any pan, pinch zoom, or double-tap zoom cancels pending single-tap placement.
+                isCameraMoving = true
                 pendingTapTask?.cancel()
                 pendingTapTask = nil
-                suppressTapUntil = Date().addingTimeInterval(0.38)
+
+                // If user started a slow double-tap or one-finger drag zoom right after a tap committed, revert that accidental pin.
+                if Date().timeIntervalSince(lastCommittedTapTime) < 0.38 {
+                    selectedCoord = previousSelectedCoord
+                    store.selectedPlaceName = previousPlaceName
+                    store.cancelPendingGeocode()
+                    lastCommittedTapTime = .distantPast
+                }
+
+                cameraIdleTask?.cancel()
+                cameraIdleTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    isCameraMoving = false
+                }
             }
             .onTapGesture { screenPoint in
                 handleRawMapTap(screenPoint: screenPoint, proxy: proxy)
@@ -419,13 +437,22 @@ struct ContentView: View {
             return
         }
 
+        if isCameraMoving {
+            return
+        }
+
         let now = Date()
-        if now < suppressTapUntil || now.timeIntervalSince(lastTapTimestamp) < 0.40 {
-            // Double-tap / double-tap-drag zoom gesture in progress — do not move pin.
+        if now.timeIntervalSince(lastTapTimestamp) < 0.30 {
+            // Double-tap zoom in progress — cancel/revert any pin from tap 1.
             pendingTapTask?.cancel()
             pendingTapTask = nil
             lastTapTimestamp = now
-            suppressTapUntil = now.addingTimeInterval(0.45)
+            if now.timeIntervalSince(lastCommittedTapTime) < 0.38 {
+                selectedCoord = previousSelectedCoord
+                store.selectedPlaceName = previousPlaceName
+                store.cancelPendingGeocode()
+                lastCommittedTapTime = .distantPast
+            }
             return
         }
 
@@ -433,8 +460,11 @@ struct ContentView: View {
         lastTapTimestamp = now
         pendingTapTask?.cancel()
         pendingTapTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, Date() >= suppressTapUntil else { return }
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, !isCameraMoving else { return }
+            previousSelectedCoord = selectedCoord
+            previousPlaceName = store.selectedPlaceName
+            lastCommittedTapTime = Date()
             commitMapTap(coord)
         }
     }
