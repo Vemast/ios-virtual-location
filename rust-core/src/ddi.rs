@@ -1,14 +1,17 @@
 use std::path::{Path, PathBuf};
 
-use idevice::IdeviceService;
 use idevice::provider::{IdeviceProvider, TcpProvider};
+use idevice::rsd::RsdHandshake;
 use idevice::services::lockdown::LockdownClient;
 use idevice::services::mobile_image_mounter::ImageMounter;
+use idevice::tcp::handle::AdapterHandle;
+use idevice::{Idevice, IdeviceService};
 
 use crate::logger::log_info;
 
 const DDI_BASE_URL: &str =
     "https://github.com/doronz88/DeveloperDiskImage/raw/main/PersonalizedImages/Xcode_iOS_DDI_Personalized";
+const RSD_IMAGE_MOUNTER_SERVICE: &str = "com.apple.mobile.mobile_image_mounter.shim.remote";
 
 struct DdiArtifact {
     filename: &'static str,
@@ -116,26 +119,117 @@ pub async fn download_ddi_if_needed(data_dir: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+pub async fn query_device_info(provider: TcpProvider) -> Result<u64, String> {
+    let mut lockdown = LockdownClient::connect(&provider)
+        .await
+        .map_err(|e| format!("Lockdown TCP connect failed: {e:?}"))?;
+
+    if let Ok(ver) = lockdown.get_value(Some("ProductVersion"), None).await {
+        if let Some(s) = ver.as_string() {
+            log_info(format!("Lockdown pre-session iOS version: {s}"));
+        }
+    }
+
+    let pairing = provider
+        .get_pairing_file()
+        .await
+        .map_err(|e| format!("failed reading pairing file: {e:?}"))?;
+
+    lockdown
+        .start_session(&pairing)
+        .await
+        .map_err(|e| format!("Lockdown TLS start_session failed: {e:?}"))?;
+    log_info("Lockdown TLS session established");
+
+    let ecid_val = lockdown
+        .get_value(Some("UniqueChipID"), None)
+        .await
+        .map_err(|e| format!("failed reading UniqueChipID: {e:?}"))?;
+
+    ecid_val
+        .as_unsigned_integer()
+        .ok_or_else(|| "UniqueChipID is not an unsigned integer".to_string())
+}
+
+pub async fn ensure_personalized_ddi_mounted_rsd(
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    ecid: u64,
+    data_dir: PathBuf,
+) -> Result<(), String> {
+    let port = handshake
+        .services
+        .get(RSD_IMAGE_MOUNTER_SERVICE)
+        .map(|s| s.port)
+        .ok_or_else(|| format!("{RSD_IMAGE_MOUNTER_SERVICE} not found in RSD services"))?;
+
+    let stream = handle
+        .connect(port)
+        .await
+        .map_err(|e| format!("RSD ImageMounter TCP connect failed: {e:?}"))?;
+    let mut idevice = Idevice::new(Box::new(stream), "PinLock");
+    idevice
+        .rsd_checkin()
+        .await
+        .map_err(|e| format!("RSD ImageMounter checkin failed: {e:?}"))?;
+    let mut mounter = ImageMounter::new(idevice);
+
+    if mounter.lookup_image("Personalized").await.is_ok() {
+        log_info("Personalized DDI already mounted (via RSD)");
+        return Ok(());
+    }
+
+    log_info("Personalized DDI not mounted; preparing DDI files...");
+    download_ddi_if_needed(data_dir.clone()).await?;
+
+    let (image, trust_cache, build_manifest) = read_cached_ddi(&data_dir).await?;
+
+    log_info("Mounting Personalized DDI via RSD + Apple TSS...");
+    mounter
+        .mount_personalized_rsd(handle, handshake, image, trust_cache, &build_manifest, None, ecid)
+        .await
+        .map_err(|e| format!("RSD mount_personalized failed: {e:?}"))?;
+
+    log_info("Personalized DDI mounted successfully (via RSD)");
+    Ok(())
+}
+
 pub async fn ensure_personalized_ddi_mounted(
     provider: TcpProvider,
+    ecid: u64,
     data_dir: PathBuf,
 ) -> Result<(), String> {
     {
         let mut mounter = ImageMounter::connect(&provider)
             .await
-            .map_err(|e| format!("failed to connect mobile_image_mounter: {e}"))?;
+            .map_err(|e| format!("Lockdown mobile_image_mounter connect failed: {e:?}"))?;
         if mounter.lookup_image("Personalized").await.is_ok() {
-            log_info("Personalized Developer Disk Image already mounted");
+            log_info("Personalized Developer Disk Image already mounted (via Lockdown)");
             return Ok(());
         }
     }
 
-    log_info("Personalized DDI not mounted; querying device ECID...");
-    let ecid = query_unique_chip_id(&provider).await?;
-
+    log_info("Personalized DDI not mounted (Lockdown); preparing DDI files...");
     download_ddi_if_needed(data_dir.clone()).await?;
 
-    let dir = ddi_dir(&data_dir);
+    let (image, trust_cache, build_manifest) = read_cached_ddi(&data_dir).await?;
+
+    log_info("Mounting Personalized DDI via Lockdown + Apple TSS...");
+    let mut mounter = ImageMounter::connect(&provider)
+        .await
+        .map_err(|e| format!("failed reconnecting mobile_image_mounter: {e:?}"))?;
+
+    mounter
+        .mount_personalized(&provider, image, trust_cache, &build_manifest, None, ecid)
+        .await
+        .map_err(|e| format!("Lockdown mount_personalized failed: {e:?}"))?;
+
+    log_info("Personalized DDI mounted successfully (via Lockdown)");
+    Ok(())
+}
+
+async fn read_cached_ddi(data_dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    let dir = ddi_dir(data_dir);
     let image = tokio::fs::read(dir.join("Image.dmg"))
         .await
         .map_err(|e| format!("failed reading Image.dmg: {e}"))?;
@@ -145,46 +239,5 @@ pub async fn ensure_personalized_ddi_mounted(
     let build_manifest = tokio::fs::read(dir.join("BuildManifest.plist"))
         .await
         .map_err(|e| format!("failed reading BuildManifest.plist: {e}"))?;
-
-    log_info("Mounting Personalized DDI via Apple TSS...");
-    let mut mounter = ImageMounter::connect(&provider)
-        .await
-        .map_err(|e| format!("failed reconnecting mobile_image_mounter: {e}"))?;
-
-    mounter
-        .mount_personalized(&provider, image, trust_cache, &build_manifest, None, ecid)
-        .await
-        .map_err(|e| format!("failed mounting Personalized DDI: {e}"))?;
-
-    log_info("Personalized DDI mounted successfully");
-    Ok(())
-}
-
-async fn query_unique_chip_id(provider: &TcpProvider) -> Result<u64, String> {
-    let mut lockdown = LockdownClient::connect(provider)
-        .await
-        .map_err(|e| format!("failed connecting to lockdownd: {e}"))?;
-    let pairing = provider
-        .get_pairing_file()
-        .await
-        .map_err(|e| format!("failed reading pairing file: {e}"))?;
-    lockdown
-        .start_session(&pairing)
-        .await
-        .map_err(|e| format!("lockdown start_session failed: {e}"))?;
-
-    if let Ok(ver) = lockdown.get_value(Some("ProductVersion"), None).await {
-        if let Some(s) = ver.as_string() {
-            log_info(format!("Device iOS version: {s}"));
-        }
-    }
-
-    let ecid_val = lockdown
-        .get_value(Some("UniqueChipID"), None)
-        .await
-        .map_err(|e| format!("failed reading UniqueChipID: {e}"))?;
-
-    ecid_val
-        .as_unsigned_integer()
-        .ok_or_else(|| "UniqueChipID is not an unsigned integer".to_string())
+    Ok((image, trust_cache, build_manifest))
 }

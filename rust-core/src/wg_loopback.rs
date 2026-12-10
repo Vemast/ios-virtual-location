@@ -169,6 +169,8 @@ impl WgReflectorHandle {
             let mut dec_buf = vec![0u8; MAX_PACKET];
             let mut enc_buf = vec![0u8; MAX_PACKET];
             let mut last_peer: Option<SocketAddr> = None;
+            let mut logged_handshake = false;
+            let mut logged_reflect = false;
             let mut ticker = interval(Duration::from_millis(250));
 
             loop {
@@ -197,6 +199,8 @@ impl WgReflectorHandle {
                             &rx_buf[..n],
                             &mut dec_buf,
                             &mut enc_buf,
+                            &mut logged_handshake,
+                            &mut logged_reflect,
                         ).await;
                     }
                 }
@@ -235,15 +239,25 @@ async fn handle_udp_datagram(
     datagram: &[u8],
     dec_buf: &mut [u8],
     enc_buf: &mut [u8],
+    logged_handshake: &mut bool,
+    logged_reflect: &mut bool,
 ) {
     let src_ip: Option<IpAddr> = Some(peer.ip());
     match tunn.decapsulate(src_ip, datagram, dec_buf) {
         TunnResult::WriteToNetwork(out) => {
+            if !*logged_handshake {
+                *logged_handshake = true;
+                log_info(format!("WireGuard handshake active with peer {peer}"));
+            }
             let _ = socket.send_to(out, peer).await;
             flush_queued(socket, tunn, peer, enc_buf).await;
         }
         TunnResult::WriteToTunnelV4(ip_pkt, _) => {
             if reflect_ipv4_packet(ip_pkt) {
+                if !*logged_reflect {
+                    *logged_reflect = true;
+                    log_info("WireGuard loopback reflecting 10.7.0.2 <-> 10.7.0.1 traffic");
+                }
                 let copy = ip_pkt.to_vec();
                 if let TunnResult::WriteToNetwork(out) = tunn.encapsulate(&copy, enc_buf) {
                     let _ = socket.send_to(out, peer).await;

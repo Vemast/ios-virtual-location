@@ -9,19 +9,24 @@ use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
 use idevice::rsd::RsdHandshake;
 use idevice::services::core_device_proxy::CoreDeviceProxy;
+use idevice::tcp::handle::AdapterHandle;
 use idevice::{IdeviceService, ReadWrite};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::time::{Duration, interval, timeout};
 
-use crate::ddi::{download_ddi_if_needed, ensure_personalized_ddi_mounted, has_cached_ddi};
+use crate::ddi::{
+    download_ddi_if_needed, ensure_personalized_ddi_mounted, ensure_personalized_ddi_mounted_rsd,
+    has_cached_ddi, query_device_info,
+};
 use crate::logger::log_info;
 use crate::wg_loopback::{DEFAULT_WG_PORT, WgKeyBundle, WgReflectorHandle};
 
 const PAIRING_FILENAME: &str = "pairing.mobiledevicepairing";
 const CONFIG_FILENAME: &str = "pinlock_config.json";
 const LOCKDOWN_PORT: u16 = 62078;
+const DTSERVICEHUB_SERVICE: &str = "com.apple.instruments.dtservicehub";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedConfig {
@@ -159,7 +164,7 @@ impl PinLockEngine {
 
     pub fn save_pairing_file(&self, bytes: &[u8]) -> Result<(), String> {
         PairingFile::from_bytes(bytes)
-            .map_err(|e| format!("invalid .mobiledevicepairing file: {e}"))?;
+            .map_err(|e| format!("invalid .mobiledevicepairing file: {e:?}"))?;
         std::fs::write(self.pairing_path(), bytes)
             .map_err(|e| format!("failed saving pairing file: {e}"))?;
         log_info("Saved and validated .mobiledevicepairing file");
@@ -486,7 +491,7 @@ fn load_provider(data_dir: &Path, cfg: &PersistedConfig) -> Result<TcpProvider, 
     let bytes = std::fs::read(&pairing_path)
         .map_err(|e| format!("failed reading pairing file: {e}"))?;
     let pairing_file = PairingFile::from_bytes(&bytes)
-        .map_err(|e| format!("invalid pairing file: {e}"))?;
+        .map_err(|e| format!("invalid pairing file: {e:?}"))?;
     let addr: IpAddr = cfg
         .device_ip
         .parse()
@@ -500,15 +505,45 @@ fn load_provider(data_dir: &Path, cfg: &PersistedConfig) -> Result<TcpProvider, 
     })
 }
 
+async fn open_coredevice_rsd(
+    data_dir: &Path,
+    cfg: &PersistedConfig,
+) -> Result<(AdapterHandle, RsdHandshake), String> {
+    let provider = load_provider(data_dir, cfg)?;
+    let proxy = timeout(Duration::from_secs(10), CoreDeviceProxy::connect(&provider))
+        .await
+        .map_err(|_| "Timed out connecting CoreDeviceProxy".to_string())?
+        .map_err(|e| format!("CoreDeviceProxy failed: {e:?}"))?;
+
+    let rsd_port = proxy.tunnel_info().server_rsd_port;
+    log_info(format!("CoreDeviceProxy connected (RSD port {rsd_port})"));
+
+    let adapter = proxy
+        .create_software_tunnel()
+        .map_err(|e| format!("create_software_tunnel failed: {e:?}"))?;
+    let mut handle = adapter.to_async_handle();
+
+    let rsd_stream = timeout(Duration::from_secs(10), handle.connect(rsd_port))
+        .await
+        .map_err(|_| "Timed out connecting RSD port".to_string())?
+        .map_err(|e| format!("RSD connect failed: {e:?}"))?;
+
+    let handshake = timeout(Duration::from_secs(10), RsdHandshake::new(rsd_stream))
+        .await
+        .map_err(|_| "Timed out during RSD handshake".to_string())?
+        .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
+
+    log_info(format!("RSD handshake complete ({} services)", handshake.services.len()));
+    Ok((handle, handshake))
+}
+
 async fn connect_location_client(
     data_dir: PathBuf,
     cfg: PersistedConfig,
     shared: Arc<Mutex<SharedState>>,
     lat: f64,
     lng: f64,
-) -> Result<(idevice::tcp::handle::AdapterHandle, RemoteServerClient<Box<dyn ReadWrite + 'static>>), String> {
-    let provider = load_provider(&data_dir, &cfg)?;
-
+) -> Result<(AdapterHandle, RemoteServerClient<Box<dyn ReadWrite + 'static>>), String> {
     update_status(
         &shared,
         "connecting",
@@ -525,16 +560,7 @@ async fn connect_location_client(
         Err(_) => return Err(format!("Timed out reaching {probe_addr}")),
     }
 
-    update_status(
-        &shared,
-        "mounting_ddi",
-        "Checking Personalized Developer Disk Image...",
-        Some(lat),
-        Some(lng),
-    );
-    ensure_personalized_ddi_mounted(provider, data_dir.clone()).await?;
-
-    let provider = load_provider(&data_dir, &cfg)?;
+    let ecid = query_device_info(load_provider(&data_dir, &cfg)?).await?;
 
     update_status(
         &shared,
@@ -543,39 +569,61 @@ async fn connect_location_client(
         Some(lat),
         Some(lng),
     );
+    let (mut handle, mut handshake) = open_coredevice_rsd(&data_dir, &cfg).await?;
 
-    let proxy = timeout(Duration::from_secs(10), CoreDeviceProxy::connect(&provider))
-        .await
-        .map_err(|_| "Timed out connecting CoreDeviceProxy".to_string())?
-        .map_err(|e| format!("CoreDeviceProxy failed: {e}"))?;
+    if !handshake.services.contains_key(DTSERVICEHUB_SERVICE) {
+        log_info(format!("{DTSERVICEHUB_SERVICE} not advertised yet; mounting Personalized DDI..."));
+        update_status(
+            &shared,
+            "mounting_ddi",
+            "Mounting Personalized Developer Disk Image...",
+            Some(lat),
+            Some(lng),
+        );
 
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("create_software_tunnel failed: {e}"))?;
-    let mut handle = adapter.to_async_handle();
+        let rsd_res = ensure_personalized_ddi_mounted_rsd(
+            &mut handle,
+            &mut handshake,
+            ecid,
+            data_dir.clone(),
+        )
+        .await;
 
-    let rsd_stream = timeout(Duration::from_secs(10), handle.connect(rsd_port))
-        .await
-        .map_err(|_| "Timed out connecting RSD port".to_string())?
-        .map_err(|e| format!("RSD connect failed: {e}"))?;
+        if let Err(rsd_err) = rsd_res {
+            log_info(format!("RSD DDI mount unavailable ({rsd_err}), trying Lockdown..."));
+            ensure_personalized_ddi_mounted(
+                load_provider(&data_dir, &cfg)?,
+                ecid,
+                data_dir.clone(),
+            )
+            .await?;
+        }
 
-    let mut handshake = timeout(Duration::from_secs(10), RsdHandshake::new(rsd_stream))
-        .await
-        .map_err(|_| "Timed out during RSD handshake".to_string())?
-        .map_err(|e| format!("RSD handshake failed: {e}"))?;
+        drop(handle);
+        update_status(
+            &shared,
+            "connecting",
+            "Reopening CoreDevice / RemoteXPC tunnel...",
+            Some(lat),
+            Some(lng),
+        );
+        let reopened = open_coredevice_rsd(&data_dir, &cfg).await?;
+        handle = reopened.0;
+        handshake = reopened.1;
+    }
 
     let dt_port = handshake
         .services
-        .get("com.apple.instruments.dtservicehub")
+        .get(DTSERVICEHUB_SERVICE)
         .map(|s| s.port)
         .ok_or_else(|| {
-            "com.apple.instruments.dtservicehub not found in RSD services (ensure Personalized DDI is mounted)".to_string()
+            format!("{DTSERVICEHUB_SERVICE} not found in RSD services even after DDI mount")
         })?;
+
     let dt_stream = timeout(Duration::from_secs(10), handle.connect(dt_port))
         .await
         .map_err(|_| "Timed out opening dtservicehub".to_string())?
-        .map_err(|e| format!("dtservicehub connect failed: {e}"))?;
+        .map_err(|e| format!("dtservicehub connect failed: {e:?}"))?;
     let mut remote = RemoteServerClient::new(dt_stream);
 
     send_dtx_handshake(&mut remote).await;
@@ -640,7 +688,7 @@ async fn run_location_session(
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             return SessionOutcome::Disconnected {
-                err: format!("LocationSimulation open failed: {e}"),
+                err: format!("LocationSimulation open failed: {e:?}"),
                 latest_target: Some((cur_lat, cur_lng)),
             }
         }
@@ -665,7 +713,7 @@ async fn run_location_session(
         }
         Ok(Err(e)) => {
             return SessionOutcome::Disconnected {
-                err: format!("Failed setting location: {e}"),
+                err: format!("Failed setting location: {e:?}"),
                 latest_target: Some((cur_lat, cur_lng)),
             }
         }
@@ -686,7 +734,7 @@ async fn run_location_session(
                 match timeout(Duration::from_secs(6), loc_sim.set(cur_lat, cur_lng)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return SessionOutcome::Disconnected {
-                        err: format!("Keepalive failed: {e}"),
+                        err: format!("Keepalive failed: {e:?}"),
                         latest_target: Some((cur_lat, cur_lng)),
                     },
                     Err(_) => return SessionOutcome::Disconnected {
@@ -712,7 +760,7 @@ async fn run_location_session(
                                 );
                             }
                             Ok(Err(e)) => return SessionOutcome::Disconnected {
-                                err: format!("Move location failed: {e}"),
+                                err: format!("Move location failed: {e:?}"),
                                 latest_target: Some((lat, lng)),
                             },
                             Err(_) => return SessionOutcome::Disconnected {
@@ -737,34 +785,22 @@ async fn run_location_session(
 }
 
 async fn one_shot_clear(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), String> {
-    let provider = load_provider(&data_dir, &cfg)?;
-    let proxy = timeout(Duration::from_secs(5), CoreDeviceProxy::connect(&provider))
-        .await
-        .map_err(|_| "timeout".to_string())?
-        .map_err(|e| format!("{e}"))?;
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let adapter = proxy.create_software_tunnel().map_err(|e| format!("{e}"))?;
-    let mut handle = adapter.to_async_handle();
-    let rsd_stream = timeout(Duration::from_secs(5), handle.connect(rsd_port))
-        .await
-        .map_err(|_| "timeout".to_string())?
-        .map_err(|e| format!("{e}"))?;
-    let mut handshake = RsdHandshake::new(rsd_stream).await.map_err(|e| format!("{e}"))?;
+    let (mut handle, handshake) = open_coredevice_rsd(&data_dir, &cfg).await?;
     let dt_port = handshake
         .services
-        .get("com.apple.instruments.dtservicehub")
+        .get(DTSERVICEHUB_SERVICE)
         .map(|s| s.port)
         .ok_or_else(|| "dtservicehub not found".to_string())?;
     let dt_stream = timeout(Duration::from_secs(5), handle.connect(dt_port))
         .await
         .map_err(|_| "timeout".to_string())?
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| format!("{e:?}"))?;
     let mut remote = RemoteServerClient::new(dt_stream);
     send_dtx_handshake(&mut remote).await;
     let mut loc_sim = LocationSimulationClient::new(&mut remote)
         .await
-        .map_err(|e| format!("{e}"))?;
-    loc_sim.clear().await.map_err(|e| format!("{e}"))?;
+        .map_err(|e| format!("{e:?}"))?;
+    loc_sim.clear().await.map_err(|e| format!("{e:?}"))?;
     log_info("Cleared remote location simulation");
     Ok(())
 }
