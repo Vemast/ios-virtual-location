@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -5,14 +6,19 @@ use idevice::dvt::location_simulation::LocationSimulationClient;
 use idevice::dvt::message::AuxValue;
 use idevice::dvt::remote_server::RemoteServerClient;
 use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
-use idevice::remote_pairing::{RemotePairingLockdownService, RpPairingFile};
+use idevice::remote_pairing::{
+    RemotePairingClient, RemotePairingLockdownService, RpPairingFile, RpPairingSocket,
+    connect_tls_psk_tunnel_native,
+};
 use idevice::rsd::RsdHandshake;
 use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::lockdown::LockdownClient;
 use idevice::services::mobile_image_mounter::ImageMounter;
+use idevice::tcp::adapter::Adapter;
 use idevice::tcp::handle::AdapterHandle;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection};
 use idevice::{Idevice, IdeviceService, ReadWrite};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const DTSERVICEHUB_SERVICE: &str = "com.apple.instruments.dtservicehub";
@@ -49,6 +55,19 @@ async fn main() {
             let hold_secs: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(15);
             cmd_test_location(lat, lng, hold_secs).await
         }
+        "test-rp" => {
+            if args.len() < 7 {
+                print_usage();
+                std::process::exit(1);
+            }
+            let rp_path = PathBuf::from(&args[2]);
+            let ip = args[3].clone();
+            let port: u16 = args[4].parse().expect("invalid port");
+            let lat: f64 = args[5].parse().expect("invalid latitude");
+            let lng: f64 = args[6].parse().expect("invalid longitude");
+            let hold_secs: u64 = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(10);
+            cmd_test_rp(&rp_path, &ip, port, lat, lng, hold_secs).await
+        }
         _ => {
             print_usage();
             std::process::exit(1);
@@ -66,6 +85,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  pinlock-cli pair [output_path.rppairing]");
     eprintln!("  pinlock-cli test-location <lat> <lng> [hold_secs=15]");
+    eprintln!("  pinlock-cli test-rp <file.rppairing> <ip> <port> <lat> <lng> [hold_secs=10]");
 }
 
 async fn connect_usb() -> Result<UsbmuxdProvider, String> {
@@ -127,6 +147,111 @@ async fn cmd_pair(out_path: &Path) -> Result<(), String> {
 
     println!("SUCCESS: Saved Remote Pairing file to {}", out_path.display());
     println!("Copy this file to the iPhone's Files app and import it in PinLock -> Setup.");
+    Ok(())
+}
+
+async fn cmd_test_rp(
+    rp_path: &Path,
+    ip: &str,
+    port: u16,
+    lat: f64,
+    lng: f64,
+    hold_secs: u64,
+) -> Result<(), String> {
+    let mut rp_file = RpPairingFile::read_from_file(rp_path)
+        .await
+        .map_err(|e| format!("read rppairing: {e:?}"))?;
+
+    let addr = format!("{ip}:{port}");
+    println!("Connecting to remotepairingd at {addr}...");
+    let stream = timeout(Duration::from_secs(6), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("Timed out connecting {addr}"))?
+        .map_err(|e| format!("Connect {addr}: {e}"))?;
+
+    let mut rp_client = RemotePairingClient::new(RpPairingSocket::new(stream), "PinLock");
+    rp_client
+        .attempt_pair_verify()
+        .await
+        .map_err(|e| format!("attempt_pair_verify: {e:?}"))?;
+    println!("attempt_pair_verify OK");
+
+    rp_client
+        .validate_pairing(&mut rp_file)
+        .await
+        .map_err(|e| format!("validate_pairing: {e:?}"))?;
+    println!("validate_pairing OK");
+
+    let tunnel_port = rp_client
+        .create_tcp_listener()
+        .await
+        .map_err(|e| format!("create_tcp_listener: {e:?}"))?;
+    println!("CDTunnel TCP listener port: {tunnel_port}");
+
+    let tun_addr = format!("{ip}:{tunnel_port}");
+    let tunnel_stream = TcpStream::connect(&tun_addr)
+        .await
+        .map_err(|e| format!("Connect CDTunnel {tun_addr}: {e}"))?;
+    let cd_tunnel = connect_tls_psk_tunnel_native(tunnel_stream, rp_client.encryption_key())
+        .await
+        .map_err(|e| format!("connect_tls_psk_tunnel_native: {e:?}"))?;
+    let rsd_port = cd_tunnel.info.server_rsd_port;
+    let our_ip: IpAddr = cd_tunnel.info.client_address.parse().map_err(|e| format!("{e}"))?;
+    let their_ip: IpAddr = cd_tunnel.info.server_address.parse().map_err(|e| format!("{e}"))?;
+    let mtu = cd_tunnel.info.mtu as usize;
+    println!("TLS-PSK CDTunnel OK (RSD port {rsd_port}, MTU {mtu})");
+
+    let mut adapter = Adapter::new(Box::new(cd_tunnel.into_inner()), our_ip, their_ip);
+    adapter.set_mss(mtu.saturating_sub(60));
+    let mut handle = adapter.to_async_handle();
+    let rsd_stream = handle
+        .connect(rsd_port)
+        .await
+        .map_err(|e| format!("RSD connect: {e:?}"))?;
+    let handshake = RsdHandshake::new(rsd_stream)
+        .await
+        .map_err(|e| format!("RSD handshake: {e:?}"))?;
+    println!("RSD handshake OK ({} services)", handshake.services.len());
+
+    let dt_port = handshake
+        .services
+        .get(DTSERVICEHUB_SERVICE)
+        .map(|s| s.port)
+        .ok_or_else(|| format!("{DTSERVICEHUB_SERVICE} missing (mount DDI first)"))?;
+    let dt_stream = handle
+        .connect(dt_port)
+        .await
+        .map_err(|e| format!("dtservicehub connect: {e:?}"))?;
+    let mut remote = RemoteServerClient::new(dt_stream);
+
+    let mut caps = plist::Dictionary::new();
+    caps.insert("com.apple.private.DTXBlockCompression".into(), plist::Value::Integer(0i64.into()));
+    caps.insert("com.apple.private.DTXConnection".into(), plist::Value::Integer(1i64.into()));
+    let _ = remote
+        .call_method(
+            0,
+            Some("_notifyOfPublishedCapabilities:"),
+            Some(vec![AuxValue::archived_value(plist::Value::Dictionary(caps))]),
+            false,
+        )
+        .await;
+    let _ = timeout(Duration::from_secs(2), remote.read_message(0)).await;
+
+    let mut loc_sim = LocationSimulationClient::new(&mut remote)
+        .await
+        .map_err(|e| format!("LocationSimulationClient: {e:?}"))?;
+    loc_sim
+        .set(lat, lng)
+        .await
+        .map_err(|e| format!("LocationSimulation set: {e:?}"))?;
+    println!("SUCCESS (Remote Pairing): Simulated GPS location set to ({lat:.6}, {lng:.6})!");
+
+    if hold_secs > 0 {
+        println!("Holding location for {hold_secs}s...");
+        tokio::time::sleep(Duration::from_secs(hold_secs)).await;
+        loc_sim.clear().await.map_err(|e| format!("clear: {e:?}"))?;
+        println!("Cleared simulated location.");
+    }
     Ok(())
 }
 
