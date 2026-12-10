@@ -88,7 +88,7 @@ struct SharedState {
 
 enum EngineCmd {
     Lock { lat: f64, lng: f64 },
-    Reset,
+    Reset { anchor: Option<(f64, f64)> },
     Heartbeat,
 }
 
@@ -364,8 +364,27 @@ impl PinLockEngine {
     }
 
     pub fn reset_location(&self) -> Result<(), String> {
+        self.reset_location_with_anchor(None)
+    }
+
+    pub fn reset_location_with_anchor(&self, anchor: Option<(f64, f64)>) -> Result<(), String> {
+        let valid_anchor = anchor.filter(|(lat, lng)| {
+            lat.is_finite()
+                && lng.is_finite()
+                && (-90.0..=90.0).contains(lat)
+                && (-180.0..=180.0).contains(lng)
+        });
+        update_status(
+            &self.shared,
+            "resetting",
+            "Clearing simulated location...",
+            None,
+            None,
+        );
         self.cmd_tx
-            .send(EngineCmd::Reset)
+            .send(EngineCmd::Reset {
+                anchor: valid_anchor,
+            })
             .map_err(|_| "engine supervisor stopped".to_string())
     }
 
@@ -565,11 +584,96 @@ pub fn reconnect_backoff_secs(attempt: u32) -> u64 {
     }
 }
 
+pub fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    const EARTH_RADIUS_KM: f64 = 6371.0;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lng = (lng2 - lng1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lng / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().min(1.0).asin();
+    EARTH_RADIUS_KM * c
+}
+
+pub fn should_prime_anchor(
+    locked: Option<(f64, f64)>,
+    anchor: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let (a_lat, a_lng) = anchor?;
+    if !a_lat.is_finite()
+        || !a_lng.is_finite()
+        || !(-90.0..=90.0).contains(&a_lat)
+        || !(-180.0..=180.0).contains(&a_lng)
+    {
+        return None;
+    }
+    match locked {
+        None => Some((a_lat, a_lng)),
+        Some((l_lat, l_lng)) => {
+            if haversine_km(l_lat, l_lng, a_lat, a_lng) > 20.0 {
+                Some((a_lat, a_lng))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn current_config(shared: &Arc<Mutex<SharedState>>) -> PersistedConfig {
     shared
         .lock()
         .map(|s| s.config.clone())
         .unwrap_or_default()
+}
+
+async fn perform_one_shot_reset(
+    data_dir: PathBuf,
+    cfg: PersistedConfig,
+    wg_keys: WgKeyBundle,
+    wg_handle: Arc<AsyncMutex<Option<WgReflectorHandle>>>,
+    shared: Arc<Mutex<SharedState>>,
+    cur_target: Option<(f64, f64)>,
+    anchor: Option<(f64, f64)>,
+) {
+    update_status(&shared, "resetting", "Clearing simulated location...", None, None);
+    let res = timeout(
+        Duration::from_secs(10),
+        one_shot_clear(
+            data_dir,
+            cfg,
+            wg_keys,
+            wg_handle,
+            shared.clone(),
+            cur_target,
+            anchor,
+        ),
+    )
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            update_status(&shared, "idle", "Location reset to real GPS", None, None);
+        }
+        Ok(Err(e)) => {
+            log_info(format!("One-shot clear failed: {e}"));
+            update_status(
+                &shared,
+                "idle",
+                "Stopped PinLock — if GPS looks stuck, turn WireGuard ON and tap Force Reset GPS in Settings",
+                None,
+                None,
+            );
+        }
+        Err(_) => {
+            log_info("One-shot clear timed out after 10s");
+            update_status(
+                &shared,
+                "idle",
+                "Stopped PinLock — if GPS looks stuck, turn WireGuard ON and tap Force Reset GPS in Settings",
+                None,
+                None,
+            );
+        }
+    }
 }
 
 async fn supervisor_loop(
@@ -589,10 +693,18 @@ async fn supervisor_loop(
                 Some(EngineCmd::Lock { lat, lng }) => {
                     target = Some((lat, lng));
                 }
-                Some(EngineCmd::Reset) => {
+                Some(EngineCmd::Reset { anchor }) => {
                     let cfg = current_config(&shared);
-                    let _ = one_shot_clear(data_dir.clone(), cfg).await;
-                    update_status(&shared, "idle", "Location reset to real GPS", None, None);
+                    perform_one_shot_reset(
+                        data_dir.clone(),
+                        cfg,
+                        wg_keys.clone(),
+                        wg_handle.clone(),
+                        shared.clone(),
+                        None,
+                        anchor,
+                    )
+                    .await;
                 }
                 Some(EngineCmd::Heartbeat) => {
                     // Nothing locked; ignore keepalive nudge while idle.
@@ -602,10 +714,15 @@ async fn supervisor_loop(
             continue;
         }
 
+        let prev_target = target;
+        let mut pending_reset_anchor: Option<(f64, f64)> = None;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCmd::Lock { lat, lng } => target = Some((lat, lng)),
-                EngineCmd::Reset => target = None,
+                EngineCmd::Reset { anchor } => {
+                    target = None;
+                    pending_reset_anchor = anchor;
+                }
                 EngineCmd::Heartbeat => {}
             }
         }
@@ -613,8 +730,16 @@ async fn supervisor_loop(
         let Some((lat, lng)) = target else {
             consecutive_failures = 0;
             let cfg = current_config(&shared);
-            let _ = timeout(Duration::from_secs(3), one_shot_clear(data_dir.clone(), cfg)).await;
-            update_status(&shared, "idle", "Location reset to real GPS", None, None);
+            perform_one_shot_reset(
+                data_dir.clone(),
+                cfg,
+                wg_keys.clone(),
+                wg_handle.clone(),
+                shared.clone(),
+                prev_target,
+                pending_reset_anchor,
+            )
+            .await;
             continue;
         };
 
@@ -660,7 +785,21 @@ async fn supervisor_loop(
                         consecutive_failures,
                     );
                 }
-                target = wait_or_cancel(Duration::from_secs(delay), &mut cmd_rx, target).await;
+                let wait_out = wait_or_cancel(Duration::from_secs(delay), &mut cmd_rx, target).await;
+                target = wait_out.target;
+                if target.is_none() {
+                    consecutive_failures = 0;
+                    perform_one_shot_reset(
+                        data_dir.clone(),
+                        cfg,
+                        wg_keys.clone(),
+                        wg_handle.clone(),
+                        shared.clone(),
+                        Some((lat, lng)),
+                        wait_out.reset_anchor,
+                    )
+                    .await;
+                }
                 continue;
             }
         }
@@ -675,10 +814,23 @@ async fn supervisor_loop(
         )
         .await
         {
-            SessionOutcome::ResetRequested => {
+            SessionOutcome::ResetRequested { cleared, anchor } => {
                 target = None;
                 consecutive_failures = 0;
-                update_status(&shared, "idle", "Location reset to real GPS", None, None);
+                if cleared {
+                    update_status(&shared, "idle", "Location reset to real GPS", None, None);
+                } else {
+                    perform_one_shot_reset(
+                        data_dir.clone(),
+                        cfg,
+                        wg_keys.clone(),
+                        wg_handle.clone(),
+                        shared.clone(),
+                        Some((lat, lng)),
+                        anchor,
+                    )
+                    .await;
+                }
             }
             SessionOutcome::ChannelClosed => break,
             SessionOutcome::Disconnected {
@@ -723,12 +875,21 @@ async fn supervisor_loop(
                             consecutive_failures,
                         );
                     }
-                    target = wait_or_cancel(Duration::from_secs(delay), &mut cmd_rx, target).await;
+                    let wait_out =
+                        wait_or_cancel(Duration::from_secs(delay), &mut cmd_rx, target).await;
+                    target = wait_out.target;
                     if target.is_none() {
                         consecutive_failures = 0;
-                        let _ = timeout(Duration::from_secs(3), one_shot_clear(data_dir.clone(), cfg))
-                            .await;
-                        update_status(&shared, "idle", "Location reset to real GPS", None, None);
+                        perform_one_shot_reset(
+                            data_dir.clone(),
+                            cfg,
+                            wg_keys.clone(),
+                            wg_handle.clone(),
+                            shared.clone(),
+                            latest_target,
+                            wait_out.reset_anchor,
+                        )
+                        .await;
                     }
                 }
             }
@@ -737,7 +898,10 @@ async fn supervisor_loop(
 }
 
 enum SessionOutcome {
-    ResetRequested,
+    ResetRequested {
+        cleared: bool,
+        anchor: Option<(f64, f64)>,
+    },
     Disconnected {
         err: String,
         latest_target: Option<(f64, f64)>,
@@ -746,16 +910,26 @@ enum SessionOutcome {
     ChannelClosed,
 }
 
+struct WaitOutcome {
+    target: Option<(f64, f64)>,
+    reset_anchor: Option<(f64, f64)>,
+}
+
 async fn wait_or_cancel(
     dur: Duration,
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
     mut target: Option<(f64, f64)>,
-) -> Option<(f64, f64)> {
+) -> WaitOutcome {
     let sleep = tokio::time::sleep(dur);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return target,
+            _ = &mut sleep => {
+                return WaitOutcome {
+                    target,
+                    reset_anchor: None,
+                };
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(EngineCmd::Lock { lat, lng }) => {
@@ -763,10 +937,22 @@ async fn wait_or_cancel(
                     }
                     Some(EngineCmd::Heartbeat) => {
                         // Cut backoff short on network change or foreground return.
-                        return target;
+                        return WaitOutcome {
+                            target,
+                            reset_anchor: None,
+                        };
                     }
-                    Some(EngineCmd::Reset) | None => {
-                        return None;
+                    Some(EngineCmd::Reset { anchor }) => {
+                        return WaitOutcome {
+                            target: None,
+                            reset_anchor: anchor,
+                        };
+                    }
+                    None => {
+                        return WaitOutcome {
+                            target: None,
+                            reset_anchor: None,
+                        };
                     }
                 }
             }
@@ -1262,10 +1448,23 @@ async fn run_location_session(
                             },
                         }
                     }
-                    Some(EngineCmd::Reset) => {
+                    Some(EngineCmd::Reset { anchor }) => {
+                        update_status(&shared, "resetting", "Clearing simulated location...", None, None);
                         log_info("Clearing simulated location...");
-                        let _ = timeout(Duration::from_secs(5), loc_sim.clear()).await;
-                        return SessionOutcome::ResetRequested;
+                        let cleared = match clear_location_cleanly(
+                            &mut loc_sim,
+                            Some((cur_lat, cur_lng)),
+                            anchor,
+                        )
+                        .await
+                        {
+                            Ok(()) => true,
+                            Err(e) => {
+                                log_info(format!("Active clear failed ({e}); will retry via one-shot reset"));
+                                false
+                            }
+                        };
+                        return SessionOutcome::ResetRequested { cleared, anchor };
                     }
                     None => {
                         let _ = timeout(Duration::from_secs(2), loc_sim.clear()).await;
@@ -1277,7 +1476,42 @@ async fn run_location_session(
     }
 }
 
-async fn one_shot_clear(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), String> {
+async fn clear_location_cleanly<R: ReadWrite>(
+    loc_sim: &mut LocationSimulationClient<'_, R>,
+    cur_target: Option<(f64, f64)>,
+    anchor: Option<(f64, f64)>,
+) -> Result<(), String> {
+    if let Some((a_lat, a_lng)) = should_prime_anchor(cur_target, anchor) {
+        log_info("Priming nearby real-area coordinates before clearing long-distance pin...");
+        let _ = timeout(Duration::from_secs(4), loc_sim.set(a_lat, a_lng)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+    timeout(Duration::from_secs(5), loc_sim.clear())
+        .await
+        .map_err(|_| "Timed out clearing simulated location".to_string())?
+        .map_err(|e| format!("Failed clearing simulated location: {e:?}"))?;
+
+    // Allow CoreLocation/dtservicehub to flush, then send an idempotent second clear before closing.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let _ = timeout(Duration::from_secs(3), loc_sim.clear()).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    Ok(())
+}
+
+async fn one_shot_clear(
+    data_dir: PathBuf,
+    cfg: PersistedConfig,
+    wg_keys: WgKeyBundle,
+    wg_handle: Arc<AsyncMutex<Option<WgReflectorHandle>>>,
+    shared: Arc<Mutex<SharedState>>,
+    cur_target: Option<(f64, f64)>,
+    anchor: Option<(f64, f64)>,
+) -> Result<(), String> {
+    if cfg.use_internal_wg {
+        let _ = start_wg_inner(wg_keys, wg_handle, shared).await;
+    }
+
     let (mut guard, handshake) = if data_dir.join(RP_PAIRING_FILENAME).exists() {
         open_remote_pairing_rsd(&data_dir, &cfg).await?
     } else {
@@ -1298,7 +1532,7 @@ async fn one_shot_clear(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), S
     let mut loc_sim = LocationSimulationClient::new(&mut remote)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    loc_sim.clear().await.map_err(|e| format!("{e:?}"))?;
+    clear_location_cleanly(&mut loc_sim, cur_target, anchor).await?;
     log_info("Cleared remote location simulation");
     Ok(())
 }
@@ -1331,6 +1565,34 @@ mod tests {
         assert_eq!(reconnect_backoff_secs(2), 2);
         assert_eq!(reconnect_backoff_secs(3), 3);
         assert_eq!(reconnect_backoff_secs(10), 3);
+    }
+
+    #[test]
+    fn haversine_distance_sanity() {
+        let tokyo = (35.6762, 139.6503);
+        let london = (51.5072, -0.1276);
+        let sf = (37.7749, -122.4194);
+
+        assert!(haversine_km(tokyo.0, tokyo.1, tokyo.0, tokyo.1) < 0.001);
+        assert!(haversine_km(tokyo.0, tokyo.1, london.0, london.1) > 9000.0);
+        assert!(haversine_km(tokyo.0, tokyo.1, sf.0, sf.1) > 8000.0);
+
+        let nearby = (35.6852, 139.6503);
+        let km = haversine_km(tokyo.0, tokyo.1, nearby.0, nearby.1);
+        assert!((0.8..=1.2).contains(&km));
+    }
+
+    #[test]
+    fn should_prime_anchor_triggers_for_far_teleports_only() {
+        let tokyo = (35.6762, 139.6503);
+        let nearby = (35.69, 139.67);
+        let sf = (37.7749, -122.4194);
+
+        assert_eq!(should_prime_anchor(Some(tokyo), Some(sf)), Some(sf));
+        assert_eq!(should_prime_anchor(None, Some(sf)), Some(sf));
+        assert_eq!(should_prime_anchor(Some(tokyo), Some(nearby)), None);
+        assert_eq!(should_prime_anchor(Some(tokyo), None), None);
+        assert_eq!(should_prime_anchor(None, None), None);
     }
 
     #[test]

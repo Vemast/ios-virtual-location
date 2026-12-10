@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     var onCoordinateUpdate: ((CLLocationCoordinate2D) -> Void)?
+    var onLocationSample: ((CLLocation) -> Void)?
     var onAuthorizationChange: ((CLAuthorizationStatus) -> Void)?
 
     private let locationManager = CLLocationManager()
@@ -12,6 +13,7 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     private var playerNode: AVAudioPlayerNode?
     private var isKeepingAlive = false
     private var interruptionObserver: NSObjectProtocol?
+    private var refreshTask: Task<Void, Never>?
 
     var authorizationStatus: CLAuthorizationStatus {
         locationManager.authorizationStatus
@@ -27,8 +29,24 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     deinit {
+        refreshTask?.cancel()
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func forceRefreshRealLocation() {
+        refreshTask?.cancel()
+        locationManager.stopUpdatingLocation()
+        refreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            self.locationManager.desiredAccuracy = kCLLocationAccuracyBest
+            let auth = self.locationManager.authorizationStatus
+            if auth == .authorizedAlways || auth == .authorizedWhenInUse {
+                self.locationManager.startUpdatingLocation()
+                self.locationManager.requestLocation()
+            }
         }
     }
 
@@ -154,9 +172,15 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let coordinate = locations.last?.coordinate else { return }
+        guard let latest = locations.last else { return }
+        let coordinate = latest.coordinate
         Task { @MainActor [weak self] in
             self?.onCoordinateUpdate?(coordinate)
+            self?.onLocationSample?(latest)
         }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // Required delegate method when calling requestLocation(); transient CoreLocation errors are non-fatal.
     }
 }

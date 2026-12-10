@@ -29,14 +29,22 @@ private struct GlassSurfaceModifier: ViewModifier {
     let cornerRadius: CGFloat
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        let shielded = content
+            .background {
+                Color.clear
+                    .contentShape(shape)
+                    .onTapGesture {}
+            }
+
         if #available(iOS 26, *) {
-            content
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius))
+            shielded
+                .glassEffect(.regular, in: shape)
         } else {
-            content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+            shielded
+                .background(.ultraThinMaterial, in: shape)
                 .overlay {
-                    RoundedRectangle(cornerRadius: cornerRadius)
+                    shape
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
                 }
                 .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
@@ -48,11 +56,12 @@ private struct GlassCapsuleModifier: ViewModifier {
     let isInteractive: Bool
 
     func body(content: Content) -> some View {
+        let surfaced = content.contentShape(Capsule())
         if #available(iOS 26, *) {
-            content
+            surfaced
                 .glassEffect(isInteractive ? .regular.interactive() : .regular, in: Capsule())
         } else {
-            content
+            surfaced
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay {
                     Capsule()
@@ -63,15 +72,13 @@ private struct GlassCapsuleModifier: ViewModifier {
     }
 }
 
-private struct GlassCircleButtonModifier: ViewModifier {
+private struct PinLockCircleSurfaceModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
             content
-                .frame(minWidth: PinLockDesign.Layout.minTouchTarget, minHeight: PinLockDesign.Layout.minTouchTarget)
                 .glassEffect(.regular.interactive(), in: Circle())
         } else {
             content
-                .frame(minWidth: PinLockDesign.Layout.minTouchTarget, minHeight: PinLockDesign.Layout.minTouchTarget)
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay {
                     Circle()
@@ -79,6 +86,38 @@ private struct GlassCircleButtonModifier: ViewModifier {
                 }
                 .shadow(color: .black.opacity(0.1), radius: 8, y: 3)
         }
+    }
+}
+
+struct PinLockPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(PinLockDesign.snappyAnimation, value: configuration.isPressed)
+    }
+}
+
+struct PinLockCircleIconButton: View {
+    let title: String
+    let systemImage: String
+    var tint: Color = .primary
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.headline)
+                .foregroundStyle(tint)
+                .frame(
+                    width: PinLockDesign.Layout.minTouchTarget,
+                    height: PinLockDesign.Layout.minTouchTarget
+                )
+                .contentShape(Circle())
+                .pinLockGlassCircleSurface()
+        }
+        .buttonStyle(PinLockPressButtonStyle())
+        .accessibilityLabel(title)
     }
 }
 
@@ -91,7 +130,7 @@ extension View {
         modifier(GlassCapsuleModifier(isInteractive: interactive))
     }
 
-    func pinLockGlassCircleButton() -> some View {
-        modifier(GlassCircleButtonModifier())
+    func pinLockGlassCircleSurface() -> some View {
+        modifier(PinLockCircleSurfaceModifier())
     }
 }

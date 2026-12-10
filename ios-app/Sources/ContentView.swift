@@ -31,6 +31,11 @@ struct ContentView: View {
     @State private var showSaveFavoriteAlert = false
     @State private var newFavoriteName = ""
 
+    @State private var topChromeFrame: CGRect = .zero
+    @State private var floatingControlsFrame: CGRect = .zero
+    @State private var bottomCardFrame: CGRect = .zero
+    @State private var lastUIInteractionTime: Date = .distantPast
+
     private var lockedCoordinate: CLLocationCoordinate2D? {
         guard store.isLocked,
               let lat = store.status.locked_lat,
@@ -53,69 +58,66 @@ struct ContentView: View {
             mapLayer
 
             VStack(spacing: PinLockDesign.Spacing.xSmall) {
-                topBar
-
-                if let toast = store.activeToast {
-                    ToastBannerView(toast: toast) {
-                        dismissToastAnimated()
+                topChrome
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        proxy.frame(in: .global)
+                    } action: { newFrame in
+                        topChromeFrame = newFrame
                     }
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .top).combined(with: .opacity)
-                    )
-                }
-
-                SearchBarView(
-                    query: $searchQuery,
-                    suggestions: $searchCompleter.suggestions,
-                    results: $searchResults,
-                    isSearching: $isSearching,
-                    hasSearchedWithNoResults: $hasSearchedWithNoResults,
-                    onSubmitSearch: runSearch,
-                    onSelectSuggestion: selectSuggestion,
-                    onSelectResult: selectSearchResult,
-                    onClearSearch: clearSearch,
-                    onOpenOfflineHelpers: { sheet in
-                        store.selectionHaptic += 1
-                        activeSheet = sheet
-                    }
-                )
 
                 Spacer()
 
                 HStack {
                     Spacer()
                     floatingMapControls
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .global)
+                        } action: { newFrame in
+                            floatingControlsFrame = newFrame
+                        }
                 }
 
                 BottomActionCard(
                     selectedCoord: selectedCoord,
+                    onUIInteraction: {
+                        registerUIInteraction()
+                    },
                     onRequestSaveFavorite: {
+                        registerUIInteraction()
                         store.selectionHaptic += 1
                         newFavoriteName = store.selectedPlaceName ?? ""
                         showSaveFavoriteAlert = true
                     },
                     onSelectCurrentLocation: {
+                        registerUIInteraction()
                         recenterAndSelectCurrent()
                     },
                     onOpenFavorites: {
+                        registerUIInteraction()
                         store.selectionHaptic += 1
                         activeSheet = .favorites
                     },
                     onOpenCoordinates: {
+                        registerUIInteraction()
                         store.selectionHaptic += 1
                         activeSheet = .coordinates
                     },
                     onOpenSetup: {
+                        registerUIInteraction()
                         store.selectionHaptic += 1
                         activeSheet = .onboarding
                     },
                     onOpenSettings: {
+                        registerUIInteraction()
                         store.selectionHaptic += 1
                         activeSheet = .settings
                     }
                 )
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { newFrame in
+                    bottomCardFrame = newFrame
+                }
             }
             .padding(.horizontal, PinLockDesign.Spacing.small)
             .padding(.vertical, PinLockDesign.Spacing.xSmall)
@@ -172,6 +174,15 @@ struct ContentView: View {
         }
         .onChange(of: store.liveCoordinateVersion) { _, _ in
             centerInitiallyIfNeeded()
+        }
+        .onChange(of: store.status.state) { oldState, newState in
+            if oldState == "resetting" && newState == "idle" {
+                selectedCoord = nil
+                store.selectedPlaceName = nil
+                store.cancelPendingGeocode()
+                hasCenteredInitially = false
+                centerInitiallyIfNeeded()
+            }
         }
         .task(id: searchQuery) {
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -237,57 +248,116 @@ struct ContentView: View {
                     isCameraMoving = false
                 }
             }
-            .onTapGesture { screenPoint in
-                handleRawMapTap(screenPoint: screenPoint, proxy: proxy)
+            .onTapGesture(coordinateSpace: .global) { globalPoint in
+                handleRawMapTap(globalPoint: globalPoint, proxy: proxy)
             }
         }
         .ignoresSafeArea()
     }
 
+    private var topChrome: some View {
+        VStack(spacing: PinLockDesign.Spacing.xSmall) {
+            topBar
+
+            if let toast = store.activeToast {
+                ToastBannerView(toast: toast) {
+                    registerUIInteraction()
+                    dismissToastAnimated()
+                }
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .top).combined(with: .opacity)
+                )
+            }
+
+            SearchBarView(
+                query: $searchQuery,
+                suggestions: $searchCompleter.suggestions,
+                results: $searchResults,
+                isSearching: $isSearching,
+                hasSearchedWithNoResults: $hasSearchedWithNoResults,
+                onSubmitSearch: {
+                    registerUIInteraction()
+                    runSearch()
+                },
+                onSelectSuggestion: { completion in
+                    registerUIInteraction()
+                    selectSuggestion(completion)
+                },
+                onSelectResult: { item in
+                    registerUIInteraction()
+                    selectSearchResult(item)
+                },
+                onClearSearch: {
+                    registerUIInteraction()
+                    clearSearch()
+                },
+                onOpenOfflineHelpers: { sheet in
+                    registerUIInteraction()
+                    store.selectionHaptic += 1
+                    activeSheet = sheet
+                }
+            )
+        }
+    }
+
     @ViewBuilder
     private var floatingMapControls: some View {
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+        Group {
+            if #available(iOS 26, *) {
+                GlassEffectContainer(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+                    mapControlButtonsColumn
+                }
+            } else {
                 mapControlButtonsColumn
             }
-        } else {
-            mapControlButtonsColumn
+        }
+        .background {
+            Color.clear
+                .contentShape(Capsule())
+                .padding(-4)
+                .onTapGesture {
+                    registerUIInteraction()
+                }
         }
     }
 
     private var mapControlButtonsColumn: some View {
         VStack(spacing: PinLockDesign.Layout.glassContainerSpacing) {
-            Button(mapStyleChoice.title, systemImage: mapStyleChoice.iconName) {
+            PinLockCircleIconButton(
+                title: mapStyleChoice.title,
+                systemImage: mapStyleChoice.iconName
+            ) {
+                registerUIInteraction()
                 mapStyleChoice = mapStyleChoice.next
                 store.selectionHaptic += 1
                 store.showToast(mapStyleChoice.title, icon: mapStyleChoice.iconName, style: .info)
             }
-            .labelStyle(.iconOnly)
-            .font(.headline)
-            .foregroundStyle(.primary)
-            .pinLockGlassCircleButton()
             .accessibilityHint("Switch between Standard, Hybrid, and Satellite map")
 
             if let locked = lockedCoordinate {
-                Button("Jump to locked pin", systemImage: "lock.fill") {
+                PinLockCircleIconButton(
+                    title: "Jump to locked pin",
+                    systemImage: "lock.fill",
+                    tint: .green
+                ) {
+                    registerUIInteraction()
                     store.selectionHaptic += 1
                     movePinAndCamera(to: locked)
                     store.showToast("Centered on Locked Pin", icon: "lock.fill", style: .success)
                 }
-                .labelStyle(.iconOnly)
-                .font(.headline)
-                .foregroundStyle(.green)
-                .pinLockGlassCircleButton()
                 .accessibilityHint("Center map on your active locked location")
             }
 
-            Button("Recenter on my location", systemImage: "location.fill") {
+            PinLockCircleIconButton(
+                title: "Recenter on my location",
+                systemImage: "location.fill",
+                tint: .blue
+            ) {
+                registerUIInteraction()
                 recenterOnUser()
             }
-            .labelStyle(.iconOnly)
-            .font(.headline)
-            .foregroundStyle(.blue)
-            .pinLockGlassCircleButton()
             .accessibilityHint("Center map on your current GPS location")
         }
     }
@@ -295,6 +365,7 @@ struct ContentView: View {
     private var topBar: some View {
         HStack(spacing: PinLockDesign.Spacing.xSmall) {
             StatusPillView {
+                registerUIInteraction()
                 store.selectionHaptic += 1
                 activeSheet = store.isReadyToLock ? .settings : .onboarding
             }
@@ -307,35 +378,46 @@ struct ContentView: View {
 
     @ViewBuilder
     private var topActionButtons: some View {
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+        Group {
+            if #available(iOS 26, *) {
+                GlassEffectContainer(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+                    actionButtonRow
+                }
+            } else {
                 actionButtonRow
             }
-        } else {
-            actionButtonRow
+        }
+        .background {
+            Color.clear
+                .contentShape(Capsule())
+                .padding(-4)
+                .onTapGesture {
+                    registerUIInteraction()
+                }
         }
     }
 
     private var actionButtonRow: some View {
         HStack(spacing: PinLockDesign.Layout.glassContainerSpacing) {
-            Button("Enter coordinates", systemImage: "number") {
+            PinLockCircleIconButton(
+                title: "Enter coordinates",
+                systemImage: "number"
+            ) {
+                registerUIInteraction()
                 store.selectionHaptic += 1
                 activeSheet = .coordinates
             }
-            .labelStyle(.iconOnly)
-            .font(.headline)
-            .foregroundStyle(.primary)
-            .pinLockGlassCircleButton()
             .accessibilityHint("Type or paste latitude and longitude")
 
-            Button("Saved places", systemImage: "star.fill") {
+            PinLockCircleIconButton(
+                title: "Saved places",
+                systemImage: "star.fill",
+                tint: .yellow
+            ) {
+                registerUIInteraction()
                 store.selectionHaptic += 1
                 activeSheet = .favorites
             }
-            .labelStyle(.iconOnly)
-            .font(.headline)
-            .foregroundStyle(.yellow)
-            .pinLockGlassCircleButton()
             .overlay(alignment: .topTrailing) {
                 if !store.favorites.isEmpty {
                     Text("\(min(store.favorites.count, 99))")
@@ -345,19 +427,20 @@ struct ContentView: View {
                         .padding(.vertical, 1)
                         .background(.blue, in: Capsule())
                         .offset(x: 4, y: -4)
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
             }
             .accessibilityHint("\(store.favorites.count) saved places")
 
-            Button("Settings", systemImage: "gearshape.fill") {
+            PinLockCircleIconButton(
+                title: "Settings",
+                systemImage: "gearshape.fill"
+            ) {
+                registerUIInteraction()
                 store.selectionHaptic += 1
                 activeSheet = .settings
             }
-            .labelStyle(.iconOnly)
-            .font(.headline)
-            .foregroundStyle(.primary)
-            .pinLockGlassCircleButton()
             .overlay(alignment: .topTrailing) {
                 if store.needsSetupAttention {
                     Circle()
@@ -367,6 +450,7 @@ struct ContentView: View {
                             Circle().strokeBorder(.white, lineWidth: 1.5)
                         }
                         .offset(x: 2, y: -2)
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
             }
@@ -428,7 +512,28 @@ struct ContentView: View {
         movePinAndCamera(to: live)
     }
 
-    private func handleRawMapTap(screenPoint: CGPoint, proxy: MapProxy) {
+    private func registerUIInteraction() {
+        lastUIInteractionTime = Date()
+        pendingTapTask?.cancel()
+        pendingTapTask = nil
+    }
+
+    private func isPointInsideChrome(_ globalPoint: CGPoint) -> Bool {
+        let frames = [topChromeFrame, floatingControlsFrame, bottomCardFrame]
+        return frames.contains { rect in
+            !rect.isEmpty && rect.insetBy(dx: -8, dy: -8).contains(globalPoint)
+        }
+    }
+
+    private func handleRawMapTap(globalPoint: CGPoint, proxy: MapProxy) {
+        if isPointInsideChrome(globalPoint) {
+            return
+        }
+
+        if Date().timeIntervalSince(lastUIInteractionTime) < 0.35 {
+            return
+        }
+
         if isSearchDropdownOpen {
             searchResults = []
             searchCompleter.suggestions = []
@@ -456,7 +561,7 @@ struct ContentView: View {
             return
         }
 
-        guard let coord = proxy.convert(screenPoint, from: .local) else { return }
+        guard let coord = proxy.convert(globalPoint, from: .global) else { return }
         lastTapTimestamp = now
         pendingTapTask?.cancel()
         pendingTapTask = Task { @MainActor in

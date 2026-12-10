@@ -34,8 +34,17 @@ final class PinLockStore {
 
     @ObservationIgnored private let favoritesKey = "pinlock.savedLocations.v1"
     @ObservationIgnored private let onboardingKey = "pinlock.hasSeenOnboarding.v1"
+    @ObservationIgnored private let lastRealLocationKey = "pinlock.lastRealLocation.v1"
+    @ObservationIgnored private var lastRealCoordinate: StoredRealLocation?
+    @ObservationIgnored private var ignoreRealLocationUntil: Date = .distantPast
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var geocodeTask: Task<Void, Never>?
+
+    private struct StoredRealLocation: Codable {
+        let latitude: Double
+        let longitude: Double
+        let timestamp: Date
+    }
 
     init() {
         hasSeenOnboarding = UserDefaults.standard.bool(forKey: onboardingKey)
@@ -48,6 +57,7 @@ final class PinLockStore {
         }
 
         loadFavorites()
+        loadLastRealCoordinate()
         wireCallbacks()
         keepAlive.requestLocationPermission()
         bonjour.start()
@@ -61,7 +71,7 @@ final class PinLockStore {
 
     var isBusy: Bool {
         switch status.state {
-        case "starting_vpn", "connecting", "mounting_ddi", "reconnecting", "pairing":
+        case "starting_vpn", "connecting", "mounting_ddi", "reconnecting", "pairing", "resetting":
             return true
         default:
             return false
@@ -94,6 +104,8 @@ final class PinLockStore {
             return "Reconnecting…"
         case "pairing":
             return "Pairing iPhone…"
+        case "resetting":
+            return "Resetting GPS…"
         case "error":
             return "Needs Attention"
         default:
@@ -122,6 +134,8 @@ final class PinLockStore {
             return "Restoring pin automatically\(suffix)…"
         case "pairing":
             return "Check iOS prompt and tap Allow"
+        case "resetting":
+            return "Restoring real location…"
         case "error":
             return friendlyErrorAdvice
         default:
@@ -190,7 +204,7 @@ final class PinLockStore {
 
     func handleSceneActive() {
         keepAlive.requestLocationPermission()
-        if isLockActive {
+        if isLockActive && status.state != "resetting" {
             _ = pinlock_nudge_reconnect()
         }
         refreshNow()
@@ -225,6 +239,28 @@ final class PinLockStore {
             } else if prevState == "pairing" && decoded.state == "idle" && decoded.pairing_mode == "remote_pairing" {
                 successHaptic += 1
                 showToast("iPhone Paired", subtitle: "Ready to lock locations", icon: "checkmark.seal.fill", style: .success)
+            } else if ["resetting", "locked", "reconnecting", "error", "connecting", "starting_vpn", "mounting_ddi"].contains(&prevState)
+                && decoded.state == "idle"
+            {
+                keepAlive.setKeepAliveActive(false)
+                keepAlive.forceRefreshRealLocation()
+                if decoded.message.lowercased().contains("wireguard") {
+                    warningHaptic += 1
+                    showToast(
+                        "PinLock Stopped",
+                        subtitle: "Turn WireGuard ON & tap Force Reset GPS if stuck",
+                        icon: "exclamationmark.triangle.fill",
+                        style: .warning
+                    )
+                } else {
+                    successHaptic += 1
+                    showToast(
+                        "Back to Real GPS",
+                        subtitle: "Location simulation cleared",
+                        icon: "location.fill",
+                        style: .success
+                    )
+                }
             }
 
             if prevDdi == "downloading" && decoded.ddi_status == "ready" {
@@ -362,10 +398,47 @@ final class PinLockStore {
     }
 
     func resetLocation() {
-        _ = pinlock_reset_location()
+        performReset(force: false)
+    }
+
+    func forceResetGPS() {
+        performReset(force: true)
+    }
+
+    private func performReset(force: Bool) {
+        ignoreRealLocationUntil = Date().addingTimeInterval(3.0)
+        liveCoordinate = nil
+
+        let validAnchor: StoredRealLocation? = lastRealCoordinate.flatMap { stored in
+            guard Date().timeIntervalSince(stored.timestamp) < 12 * 3600 else { return nil }
+            return stored
+        }
+
+        let rc: Int32
+        if let anchor = validAnchor {
+            rc = pinlock_reset_location_with_anchor(anchor.latitude, anchor.longitude, 1)
+        } else {
+            rc = pinlock_reset_location_with_anchor(0, 0, 0)
+        }
+
         keepAlive.setKeepAliveActive(false)
-        warningHaptic += 1
-        showToast("Back to Real GPS", subtitle: "Location simulation cleared", icon: "location.fill", style: .info)
+        selectionHaptic += 1
+        if rc == 0 {
+            showToast(
+                force ? "Forcing Real GPS Reset…" : "Resetting to Real GPS…",
+                subtitle: "Clearing simulated location",
+                icon: "location.slash.fill",
+                style: .info
+            )
+        } else {
+            errorHaptic += 1
+            showToast(
+                "Could Not Start Reset",
+                subtitle: "Turn WireGuard ON and try again",
+                icon: "exclamationmark.triangle.fill",
+                style: .error
+            )
+        }
         refreshNow()
     }
 
@@ -507,6 +580,9 @@ final class PinLockStore {
     private func wireCallbacks() {
         keepAlive.onCoordinateUpdate = { [weak self] coord in
             guard let self else { return }
+            if self.status.state == "resetting" || Date() < self.ignoreRealLocationUntil {
+                return
+            }
             if let prev = self.liveCoordinate,
                abs(prev.latitude - coord.latitude) < 0.00001,
                abs(prev.longitude - coord.longitude) < 0.00001
@@ -515,6 +591,23 @@ final class PinLockStore {
             }
             self.liveCoordinate = coord
             self.liveCoordinateVersion += 1
+        }
+        keepAlive.onLocationSample = { [weak self] location in
+            guard let self else { return }
+            guard self.status.state == "idle",
+                  Date() >= self.ignoreRealLocationUntil,
+                  location.horizontalAccuracy > 0,
+                  location.horizontalAccuracy <= 500
+            else { return }
+            let stored = StoredRealLocation(
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude,
+                timestamp: Date()
+            )
+            self.lastRealCoordinate = stored
+            if let data = try? JSONEncoder().encode(stored) {
+                UserDefaults.standard.set(data, forKey: self.lastRealLocationKey)
+            }
         }
         keepAlive.onAuthorizationChange = { [weak self] auth in
             self?.locationAuthStatus = auth
@@ -534,11 +627,18 @@ final class PinLockStore {
             self.isOnline = online
             self.networkLabel = label
             guard !isInitial else { return }
-            if self.isLockActive {
+            if self.isLockActive && self.status.state != "resetting" {
                 _ = pinlock_nudge_reconnect()
                 self.refreshNow()
             }
         }
+    }
+
+    private func loadLastRealCoordinate() {
+        guard let data = UserDefaults.standard.data(forKey: lastRealLocationKey),
+              let decoded = try? JSONDecoder().decode(StoredRealLocation.self, from: data)
+        else { return }
+        lastRealCoordinate = decoded
     }
 
     private func loadFavorites() {

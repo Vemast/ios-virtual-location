@@ -33,11 +33,14 @@ struct SearchBarView: View {
                     ProgressView()
                         .controlSize(.small)
                 } else if !query.isEmpty {
-                    Button("Clear search", systemImage: "xmark.circle.fill", action: onClearSearch)
-                        .labelStyle(.iconOnly)
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
+                    Button(action: onClearSearch) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(PinLockPressButtonStyle())
+                    .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, PinLockDesign.Spacing.small)

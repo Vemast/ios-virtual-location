@@ -138,6 +138,40 @@ Wait until you see **`ALL DONE!`** before pressing **Enter** and unplugging the 
 
 ---
 
+## How to Turn Off PinLock Completely
+
+To make sure PinLock is 100% turned off (not just unlocked) and using zero battery or background location:
+
+1. **Open PinLock and tap `Reset`** — wait until the top status pill says **Real GPS** so iOS cleanly restores your real location before shutting down the tunnel.
+2. **Close PinLock from the App Switcher** — swipe up from the bottom of your screen to open the App Switcher and swipe **PinLock** up to close it (stops background keep-alive).
+3. **Turn off WireGuard** — open the **WireGuard** app and flip the **PinLock** switch **OFF**.
+
+> **Tip after long-distance teleports (e.g., jumping to another country and resetting back):** PinLock primes your real area and flushes iOS's location simulation on Reset, so your real GPS returns automatically. If your iPhone is deep indoors with weak GPS reception and Apple Maps / Find My takes a moment to acquire a fresh fix, toggle **Airplane Mode ON for 5 seconds then OFF**, or step near a window. You can also turn WireGuard back **ON** and tap **PinLock → Settings (gear icon) → Force Reset GPS to Real Location**.
+
+---
+
+## Complete Uninstallation Guide (iPhone & PC)
+
+### On Your iPhone
+
+1. **Reset your location first:** While **WireGuard → PinLock** is still **ON**, open **PinLock** and tap **Reset** (or **Settings → Force Reset GPS to Real Location**), and wait for **Real GPS**.
+2. **Remove the WireGuard tunnel:** Open the **WireGuard** app, swipe left on **PinLock**, and tap **Delete**. *(Optionally delete the WireGuard app from your Home Screen if you do not use it for anything else.)*
+3. **Delete the PinLock app:** Long-press **PinLock** on your Home Screen → **Remove App → Delete App**. *(This also erases the internal pairing file, saved places, and cached offline image inside PinLock.)*
+4. **Remove the developer profile:** Open iPhone **Settings → General → VPN & Device Management**, tap your burner Apple ID email under *Developer App*, and tap **Remove** / **Delete Apps** if still shown.
+5. *(Optional)* Delete any backup `PinLock.rppairing` or `PinLock.conf` files you saved inside the iPhone **Files** app.
+6. *(Optional)* Turn off **Developer Mode** in **Settings → Privacy & Security → Developer Mode** → toggle **OFF** and restart your iPhone.
+
+### On Your PC (Windows & macOS)
+
+- **Windows:**
+  1. Delete **`PinLock.ipa`**, **`PinLock-Setup.exe`**, and any backup **`PinLock.rppairing`** file from your Downloads / PinLock folder (and empty the Recycle Bin if you want `PinLock.rppairing` permanently erased).
+  2. *(Optional)* Open **iLoader** → click **Sign Out** (or delete stored pairing/settings in iLoader), then uninstall **iLoader** and **Apple Devices** via Windows **Settings → Apps → Installed apps**.
+- **macOS:**
+  1. Move **`PinLock.ipa`**, **`PinLock-Setup-macOS`**, and any backup **`PinLock.rppairing`** file to **Trash** (and empty Trash).
+  2. *(Optional)* Sign out inside **iLoader**, quit **iLoader**, and move **`iLoader.app`** from Applications to Trash.
+
+---
+
 ## Weekly 7-Day Refresh (10 Seconds, Nothing to Re-Configure!)
 
 Because apps signed with a **free** Apple ID expire after **7 days** (PinLock will crash immediately on launch when expired):
@@ -178,6 +212,7 @@ Because apps signed with a **free** Apple ID expire after **7 days** (PinLock wi
 | **Status pill shows `Reconnecting…` when signal changes** | Normal! Cell signal switched or iOS paused the local socket briefly. | Wait 1–3 seconds—PinLock reconnects automatically over the local WireGuard tunnel. Only if it still fails after several tries, check that WireGuard is still ON. |
 | **GPS resets to real location when screen locks or after 1–2 minutes** | Background Location wasn't set to **Always**, WireGuard was turned off, or PinLock was swiped closed. | 1. iPhone **Settings → Apps → PinLock → Location →** choose **Always** (and leave Precise Location ON).<br>2. Do **not** swipe PinLock away in the App Switcher.<br>3. Make sure **Low Power Mode** isn't killing WireGuard, or reopen PinLock once. |
 | **Apple / Google Maps shows real GPS right after PinLock says `Location Locked`** | Another app cached real GPS just before locking, OR old WireGuard tunnel is conflicting. | Force-quit Apple Maps / Google Maps and reopen it, **or** tap **Reset** and **Lock Location Here** again. Check **Settings → Advanced & Diagnostics → Diagnostic Logs** if it persists. |
+| **Location stays stuck or blank on my own iPhone after resetting from far away** | iOS CoreLocation cached the far-away coordinates indoors while waiting for real GPS satellites, or PinLock was closed / WireGuard was turned off before Reset finished clearing. | 1. Make sure **WireGuard → PinLock** is switched **ON**, open **PinLock → Settings (gear icon)**, and tap **Force Reset GPS to Real Location**.<br>2. Wait until the top pill says **Real GPS** before turning WireGuard OFF or swiping PinLock closed.<br>3. If your iPhone is indoors, toggle **Airplane Mode ON for 5 seconds then OFF** (or step near a window) so iOS drops the stale cache and locks onto a fresh real fix. |
 
 ---
 

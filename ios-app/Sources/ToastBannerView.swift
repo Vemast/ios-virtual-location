@@ -55,6 +55,7 @@ private struct ToastButtonStyle: ButtonStyle {
         .padding(.horizontal, PinLockDesign.Spacing.medium)
         .padding(.vertical, PinLockDesign.Spacing.small)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Capsule())
         .pinLockGlassCapsule(interactive: true)
         .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
         .animation(PinLockDesign.snappyAnimation, value: configuration.isPressed)

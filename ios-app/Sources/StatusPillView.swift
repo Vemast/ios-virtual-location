@@ -10,7 +10,7 @@ struct StatusPillView: View {
         switch store.status.state {
         case "locked":
             return .green
-        case "reconnecting", "starting_vpn", "connecting", "mounting_ddi", "pairing":
+        case "reconnecting", "starting_vpn", "connecting", "mounting_ddi", "pairing", "resetting":
             return .orange
         case "error":
             return .red
@@ -50,9 +50,10 @@ struct StatusPillView: View {
             .padding(.horizontal, PinLockDesign.Spacing.medium)
             .padding(.vertical, PinLockDesign.Spacing.xSmall)
             .frame(minHeight: PinLockDesign.Layout.minTouchTarget)
+            .contentShape(Capsule())
             .pinLockGlassCapsule(interactive: true)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PinLockPressButtonStyle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(store.friendlyStatusTitle), \(store.friendlyStatusSubtitle)")
         .accessibilityHint("Opens PinLock setup and status")
