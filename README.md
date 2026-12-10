@@ -1,47 +1,192 @@
 # PinLock — Untethered iOS Virtual Location (iOS 17–27)
 
-PinLock locks your iPhone's system-wide GPS location to a chosen map coordinate without keeping a PC plugged in. It uses Apple's **Developer Location Simulation (`LocationSimulation`)** over **Remote Pairing (TLS-PSK CDTunnel + RSD)** and an on-device **WireGuard loopback tunnel** (`127.0.0.1:51820` ↔ `10.7.0.1`).
+PinLock lets you set your iPhone's system-wide GPS location to any point on Earth—**without keeping your iPhone plugged into a PC**—until you tap **Reset**.
 
-## Privacy & Safety
-- **Zero private files in this repo:** `.gitignore` blocks all `*.mobiledevicepairing`, `*.rppairing`, `*.conf`, `*.p12`, `*.mobileprovision`, and key files.
-- **Unsigned cloud build:** GitHub Actions compiles an unsigned `PinLock.ipa` and `pinlock-cli.exe`. You sign the `.ipa` yourself using your burner Apple ID.
-- **On-device loopback only:** The WireGuard tunnel routes only `10.7.0.1` back to `127.0.0.1` inside your phone — no external VPN server sees your traffic.
-
----
-
-## One-Time Setup Guide (iOS 26.4 / 27)
-
-### 1. Download `PinLock.ipa` & `pinlock-cli.exe`
-1. Open the **Actions** tab of this GitHub repository and click the latest green **Build PinLock IPA** run.
-2. Download both artifacts:
-   - **`PinLock-ipa`** → unzip to get **`PinLock.ipa`**
-   - **`PinLock-cli-windows`** → unzip to get **`pinlock-cli.exe`**
-
-### 2. Install `PinLock.ipa` & Generate Remote Pairing File (PC Once)
-1. On the iPhone, ensure **Settings → Privacy & Security → Developer Mode** is **On**, and install the official **WireGuard** app (free) from the App Store.
-2. Plug the iPhone into your Windows PC via USB and unlock it.
-3. Open **iLoader**, click **Import IPA**, and select **`PinLock.ipa`** (trust the burner developer certificate under **Settings → General → VPN & Device Management**).
-4. Generate your iOS 27 **Remote Pairing** file using `pinlock-cli.exe` (accept the Allow/passcode prompt on the iPhone if shown):
-   ```powershell
-   .\pinlock-cli.exe pair PinLock.rppairing
-   ```
-5. Send **`PinLock.rppairing`** to the iPhone's **Files** app.
-
-### 3. Configure PinLock (First Launch Only)
-1. Open **PinLock** and tap the **Gear icon (Setup)**.
-2. **Step 1 (Remote Pairing):** Tap **Import Remote Pairing (.rppairing / .plist)** and select **`PinLock.rppairing`**.
-3. **Step 2 (WireGuard):** Tap **Export PinLock.conf to WireGuard** and import it into **WireGuard** (`Address = 10.7.0.2/30`).
-4. **Step 3 (Developer Disk Image):** Tap **Pre-download Personalized DDI (~70 MB)** (or let it auto-download on first lock).
-5. Grant **Location → Always Allow** and **Local Network** permissions when prompted.
+- **100% Free & Open Source:** Uses your free Apple ID + the free **WireGuard** App Store app + GitHub Actions builds (you can inspect every line of code).
+- **Works Untethered & in the Subway:** Runs an on-device WireGuard loopback tunnel (`127.0.0.1:51820` ↔ `10.7.0.1`) so your pinned GPS stays locked even after unplugging USB, locking the screen, or riding underground in the subway without cell service.
+- **1-Click PC Setup:** Double-click **`PinLock-Setup.exe`** (Windows) or run **`PinLock-Setup-macOS`** (Mac) over USB and it pairs and pushes the pairing file directly inside PinLock—no emailing or digging through folders.
 
 ---
 
-## Daily Use (No PC Needed)
-1. Open **WireGuard** and turn the **PinLock** tunnel **ON**.
-2. Open **PinLock**, search or tap any spot on the map, and tap **Lock Location Here**.
-3. Wait for the green **Location Locked** pill. Your GPS stays pinned there until you tap **Reset** (or reboot).
+## Privacy & Safety (Read Before Starting)
 
-### Testing Location Over USB From Windows
-```powershell
-.\pinlock-cli.exe test-location 40.876829 -73.890622 15
-```
+- **Use a free burner Apple ID for sideloading:** Because free Apple developer signing asks you to log into **iLoader** with an Apple ID to generate a personal 7-day app signing certificate, create a separate **free burner Apple ID** (`icloud.com` / `gmail.com`) instead of signing into your main personal iCloud account on sideloading tools. *(Do **not** log out of your main Apple ID in iPhone Settings—only enter the burner Apple ID inside iLoader on your PC.)*
+- **Your pairing file stays on your PC and iPhone:** `PinLock-Setup.exe` creates a unique `PinLock.rppairing` file cryptographically tied to your iPhone and copies it into PinLock over USB. **Never share or upload your `.rppairing` file anywhere.**
+- **No external VPN servers:** PinLock's WireGuard config routes **only** `10.7.0.1/32` back to `127.0.0.1` inside your own phone. Zero internet traffic leaves your device through WireGuard.
+
+---
+
+## What You Need Before Starting
+
+1. **iPhone** running **iOS 17 through iOS 27** (including iOS 26.4+ / 27.2.1).
+2. **Windows 10/11 PC** or **Mac** (needed once for ~5 minutes to install & pair, and once every 7 days for a 10-second app refresh).
+3. **USB data cable** connecting your iPhone to your PC (charging-only cables won't work).
+4. **A free burner Apple ID** (with 2FA enabled on a phone number/device so Apple allows free developer signing).
+5. **Free software:**
+   - **On iPhone:** Install **[WireGuard](https://apps.apple.com/app/wireguard/id1441195209)** from the App Store (official free app).
+   - **On Windows PC:** Install **[Apple Devices](https://apps.microsoft.com/detail/9NP83LWLPZ9K)** (or iTunes) from the Microsoft Store so Windows can talk to your iPhone over USB.
+   - **On PC (Windows/Mac):** Download **[iLoader](https://github.com/nab138/iloader/releases)** (used to install `PinLock.ipa` onto your iPhone).
+
+---
+
+## Step-by-Step First-Time Setup (~5 Minutes)
+
+### Step 1: Prepare Your iPhone
+
+1. Install the free **WireGuard** app from the App Store on your iPhone.
+2. Turn on **Developer Mode** on your iPhone:
+   - Open **Settings → Privacy & Security → Developer Mode** → toggle **ON**.
+   - Tap **Restart**. After the iPhone boots back up, unlock it and tap **Turn On** on the popup (enter your passcode).
+   - *(Don't see "Developer Mode" in Settings? Don't worry—Step 4's `PinLock-Setup` will automatically reveal it on your iPhone and tell you.)*
+
+---
+
+### Step 2: Download PinLock Files on Your PC
+
+Open **[Releases → Latest](https://github.com/Vemast/ios-virtual-location/releases/latest)** and download **2 files**:
+
+1. **`PinLock.ipa`** *(for everyone)*
+2. Pick your computer's 1-click setup tool:
+   - **Windows:** **`PinLock-Setup.exe`**
+   - **macOS:** **`PinLock-Setup-macOS`**
+
+Put **`PinLock.ipa`** and **`PinLock-Setup.exe`** in the same folder (for example, your `Downloads` or a `PinLock` folder).
+
+> *(Alternative if you want the absolute newest commit instead of a tagged release: open the **Actions** tab → click the top green **Build PinLock IPA** run → download **PinLock-ipa** and **PinLock-Setup-windows** / **PinLock-Setup-macOS** and unzip them.)*
+
+---
+
+### Step 3: Install `PinLock.ipa` onto Your iPhone (Using iLoader)
+
+1. Close **3uTools** if you have it installed (two Apple USB tools running at the same time can conflict).
+2. *(Windows only)* If you just installed **Apple Devices** from the Microsoft Store, open it once, plug in your iPhone via USB, unlock the iPhone, and tap **Trust This Computer**.
+3. Open **iLoader** on your PC.
+4. Click **Apple ID** (top-left) and sign in with your **burner Apple ID** (complete any 2FA code prompt).
+5. In **Devices**, make sure your iPhone shows up (if it says *No devices found*, click **Refresh** or see [Troubleshooting](#troubleshooting--error-fixes) below).
+6. Click **Import IPA** (rightmost installer button) and select **`PinLock.ipa`**.
+   - Wait until iLoader says installation succeeded.
+   - *(Tip: Use **Import IPA** directly—you do **not** need SideStore or LocalDevVPN.)*
+7. Trust PinLock on your iPhone:
+   - Open iPhone **Settings → General → VPN & Device Management**.
+   - Tap your burner Apple ID email under *Developer App*.
+   - Tap **Trust "..." → Trust** (reboot/passcode if asked by iOS).
+
+---
+
+### Step 4: Run 1-Click `PinLock-Setup` (Pairs & Installs Into PinLock Automatically)
+
+Keep your iPhone **plugged in via USB and unlocked on the Home Screen**:
+
+- **On Windows:** Double-click **`PinLock-Setup.exe`**.
+  - *(If Windows Defender SmartScreen says "Windows protected your PC", click **More info → Run anyway**.)*
+- **On macOS:** Open **Terminal**, `cd` into the folder with the downloaded file, and run:
+  ```bash
+  chmod +x ./PinLock-Setup-macOS && ./PinLock-Setup-macOS
+  ```
+  *(If macOS Gatekeeper blocks it, go to **System Settings → Privacy & Security → Open Anyway**.)*
+
+**What `PinLock-Setup` does automatically:**
+1. Connects to your iPhone over USB and verifies Developer Mode is **ON**.
+2. Detects PinLock's installed bundle ID on your iPhone.
+3. Generates a fresh iOS 17–27 **Remote Pairing** file (tap **Allow** / **Trust** and enter your iPhone passcode if iOS prompts!).
+4. Pushes the pairing file directly into PinLock's internal storage (`/Documents/PinLockData/rp_pairing.plist`) and verifies the byte count.
+5. Saves an extra backup copy (`PinLock.rppairing`) next to `PinLock-Setup.exe`.
+
+Wait until you see **`ALL DONE!`** before pressing **Enter** and unplugging the USB cable.
+
+> *(Manual fallback: if auto-push ever says PinLock wasn't found, send the backup `PinLock.rppairing` to the iPhone's **Files** app—via iCloud Drive / Google Drive / email—then open **PinLock → Settings (gear icon) → Import Pairing File (.rppairing)**.)*
+
+---
+
+### Step 5: Finish Inside PinLock & WireGuard (~1 Minute, No PC Needed)
+
+1. **Open PinLock** on your iPhone:
+   - If the Quick Setup screen appears, **Step 1 (Add Pairing File)** should already show a green **Paired ✓** badge!
+2. **Send the WireGuard config:**
+   - Tap **Send Config to WireGuard** (or **Copy Config Instead**).
+   - Pick **WireGuard** in the share sheet. WireGuard will open and create a tunnel named **`PinLock`**.
+   - Flip the **`PinLock`** switch in WireGuard to **ON** (tap **Allow** if iOS asks permission to add VPN configurations, then enter your passcode).
+3. **Grant permissions so background lock works reliably:**
+   - Return to **PinLock** and tap **Allow Location Access** (Step 3 of Setup). First pick **Allow While Using App**, then tap **Open Settings → Set to Always** and select **Always** (in **Settings → Apps → PinLock → Location → Always**).
+   - If iOS asks *"PinLock would like to find and connect to devices on your local network"*, tap **Allow**.
+4. **(Recommended for Subway / Travel) Pre-download Offline Support:**
+   - In **PinLock → Settings (gear icon) → Subway & Offline Mode**, tap **Download Offline Support (~70 MB)** while on Wi-Fi/cellular.
+   - *(Once downloaded and locked at least once after a reboot, your pinned GPS stays active even with zero signal underground!)*
+
+---
+
+## Everyday Usage (Completely Wireless!)
+
+1. Make sure **PinLock** is switched **ON** inside the **WireGuard** app.
+2. Open **PinLock**, find a spot by **tapping anywhere on the map**, **searching**, **pasting coordinates** (`#` button), or tapping a **Saved Place** (`★` button).
+3. Tap **Lock Location Here**.
+4. Wait 1–3 seconds for the green **Location Locked** pill + toast notification.
+5. Verify in **Apple Maps** or **Google Maps**, then **unplug USB (if connected), switch apps, or lock your screen**—your location stays pinned until you tap **Reset**!
+
+### How Subway / Offline Mode Works
+- **Works with zero signal:** Once locked, everything runs locally on `127.0.0.1` inside your phone, so you will stay pinned underground in the MTA subway or in Airplane Mode (with WireGuard still ON).
+- **Signal flickers:** PinLock detects cellular/Wi-Fi drops automatically and reconnects the loopback tunnel within ~1 second if iOS interrupts it.
+- **Note on map search offline:** Searching by street name requires Apple Maps internet, so while underground pick a **Saved Place (`★`)**, enter **Coordinates (`#`)**, or tap the map.
+- **What WILL reset your location:**
+  1. Tapping **Reset** in PinLock
+  2. Swiping **PinLock** closed in the iOS App Switcher (keep it open in background!)
+  3. Turning **WireGuard** off (or turning on a different VPN)
+  4. Restarting/rebooting your iPhone *(reopen PinLock after rebooting and lock again; only the first lock after a phone restart needs brief internet to re-verify Developer Mode with Apple)*
+
+---
+
+## Weekly 7-Day Refresh (10 Seconds, Nothing to Re-Configure!)
+
+Because apps signed with a **free** Apple ID expire after **7 days** (PinLock will crash immediately on launch when expired):
+
+1. Plug your iPhone into your PC via USB (once a week, *before* or *after* the 7 days are up).
+2. Open **iLoader → Import IPA → `PinLock.ipa`** (same burner Apple ID).
+3. Done! **Do not uninstall PinLock first**—re-installing over the top keeps your pairing file, WireGuard tunnel, offline image, and saved places intact.
+
+> *(If you ever see `"No longer available"` or immediate crash on launch after 7 days, just run Step 2 above—do NOT delete PinLock or your saved places/pairing will be erased.)*
+
+---
+
+## Troubleshooting & Error Fixes
+
+### Installing & Setup Errors (PC / USB)
+
+| What You See | Cause | Exact Fix |
+| :--- | :--- | :--- |
+| **`iLoader` says `No devices found` or `PinLock-Setup` says `No iPhone detected over USB`** | Windows doesn't have Apple USB drivers running, iPhone isn't unlocked/trusted, or another Apple tool is grabbing the port. | 1. Install/open **Apple Devices** (Microsoft Store) once while the iPhone is plugged in.<br>2. Unlock the iPhone and tap **Trust This Computer?** → enter passcode.<br>3. Close **3uTools** / iTunes if open.<br>4. Try a different USB port or cable (must transfer data, not charge-only). |
+| **`Could not talk to Apple's USB service (usbmuxd)`** | Apple Mobile Device Service / Apple Devices driver is missing or stopped on Windows. | Install **Apple Devices** from the Microsoft Store, launch it once so the driver initializes, then re-run `PinLock-Setup.exe`. |
+| **`Developer Mode is OFF on this iPhone`** | iOS requires Developer Mode enabled to mount the developer location service. | On your iPhone: **Settings → Privacy & Security → Developer Mode → ON** → Restart phone → Unlock → tap **Turn On** → run `PinLock-Setup.exe` again.<br>*(Running `PinLock-Setup.exe` once already forces the Developer Mode menu to appear in Settings if it was hidden!)* |
+| **`Untrusted Developer` when opening PinLock on iPhone** | iOS blocks newly sideloaded free-account apps until you trust your burner Apple ID profile. | Open iPhone **Settings → General → VPN & Device Management** → tap your burner email → tap **Trust** → confirm **Trust**. |
+| **iLoader fails with Anisette / Server error** | Default Anisette server is temporarily busy. | Inside **iLoader → Settings → Anisette Server**, switch from `Jkcoxson` to **`iloader`** or **`StikStore`** and retry **Import IPA**. |
+| **iLoader says maximum 3 apps / App IDs reached** | Free Apple IDs only allow **3 sideloaded apps** active at a time (including SideStore if installed). | Delete unused sideloaded apps from your iPhone, or use a fresh free burner Apple ID in iLoader. *(Using **Import IPA** directly means PinLock is only 1 app total!)* |
+| **Windows Defender says `"Windows protected your PC"`** | Unsigned open-source `.exe` downloaded from GitHub triggers Windows SmartScreen. | Click **More info → Run anyway** (or build `pinlock-cli` from source with Rust yourself). |
+| **`PinLock app was not found` in `PinLock-Setup.exe`** | `PinLock-Setup.exe` was run before `PinLock.ipa` finished installing, or the developer profile wasn't trusted yet. | Install `PinLock.ipa` with **iLoader**, trust it in iPhone Settings, then double-click `PinLock-Setup.exe` again (or manually import the saved `PinLock.rppairing` via the iPhone Files app inside **PinLock → Settings**). |
+
+---
+
+### Connection & Location Lock Errors (In PinLock App)
+
+| What You See | Cause | Exact Fix |
+| :--- | :--- | :--- |
+| **`Open the WireGuard app and make sure PinLock is switched ON`** / `Timed out connecting to 10.7.0.1` | The WireGuard tunnel is OFF, another VPN is active, or an older PinLock WireGuard config (`10.7.0.2/24`) is still loaded. | 1. Open **WireGuard** → switch **PinLock** **ON**.<br>2. If upgrading from an older version, **delete the old PinLock tunnel** in WireGuard, then go to **PinLock → Settings → Send Config to WireGuard** (`10.7.0.2/30` subnet) and switch it ON. |
+| **`Cannot connect` or hangs while connecting on first launch** | iOS **Local Network** permission was denied or never accepted for PinLock. | Open iPhone **Settings → Apps → PinLock** (or Privacy & Security → Local Network) → switch **Local Network** **ON**. Also toggle WireGuard OFF and back ON. |
+| **`Lockdown TLS start_session failed: BrokenPipe (code 32)`** / yellow *"Legacy Lockdown File"* badge | On iOS 26.4 / 27+, Apple blocks legacy `.mobiledevicepairing` files over VPN tunnels. | Do **not** import an old `.mobiledevicepairing` file. Run **`PinLock-Setup.exe`** over USB to generate and push an iOS 27 **`.rppairing`** file instead. |
+| **`failed to connect mobile_image_mounter: device socket io failed`** | Very old build using Lockdown before CoreDeviceProxy, OR pairing file mismatch. | Install the latest `PinLock.ipa` from [Releases](https://github.com/Vemast/ios-virtual-location/releases/latest) and re-run `PinLock-Setup.exe`. |
+| **`Couldn't download offline support` / `Personalized DDI` error after rebooting phone** | After a full iPhone restart, iOS needs internet once to ask Apple for a personalized ticket for the Developer Disk Image. | Connect your iPhone to Wi-Fi or cellular (not Airplane Mode), open **PinLock → Settings → Download Offline Support (~70 MB)**, then lock once. Afterward it works offline again! |
+| **Status pill shows **`Reconnecting…`** in the subway** | Normal! Cell signal switched or iOS paused the local socket briefly. | Wait 1–3 seconds—PinLock reconnects automatically over the local WireGuard tunnel. Only if it still fails after several tries, check that WireGuard is still ON. |
+| **GPS resets to real location when screen locks or after 1–2 minutes** | Background Location wasn't set to **Always**, WireGuard was turned off, or PinLock was swiped closed. | 1. iPhone **Settings → Apps → PinLock → Location →** choose **Always** (and leave Precise Location ON).<br>2. Do **not** swipe PinLock away in the App Switcher.<br>3. Make sure **Low Power Mode** isn't killing WireGuard, or reopen PinLock once. |
+| **Apple / Google Maps shows real GPS right after PinLock says `Location Locked`** | Another app cached real GPS just before locking, OR old WireGuard tunnel is conflicting. | Force-quit Apple Maps / Google Maps and reopen it, **or** tap **Reset** and **Lock Location Here** again. Check **Settings → Advanced & Diagnostics → Diagnostic Logs** if it persists. |
+
+---
+
+### How to Grab Diagnostic Logs (If Something Unexpected Happens)
+Open **PinLock → Settings (gear icon) → Advanced & Diagnostics → Copy Diagnostic Logs** (button turns green when copied) and paste them into a GitHub Issue. *(Diagnostic logs contain no passwords or pairing keys.)*
+
+---
+
+## Project Layout (For Developers)
+
+- [rust-core/](rust-core) — Static Rust library (`pinlock_core`) with WireGuard `boringtun` UDP packet reflector (`10.7.0.2 ↔ 10.7.0.1`), Remote Pairing TLS-PSK CDTunnel + RSD client, DDI downloader/mounter, and fast subway reconnect supervisor.
+- [ios-app/](ios-app) — SwiftUI + MapKit iOS 17–27 app (`@Observable`, iOS 26 Liquid Glass with Material fallbacks, silent audio + background location keep-alive, `NWPathMonitor`, Bonjour discovery, onboarding & self-service settings).
+- [pinlock-cli/](pinlock-cli) — Cross-platform USB companion tool (**`PinLock-Setup`**) for Windows & macOS: verifies Developer Mode, pairs via Remote Pairing over USB, auto-pushes `rp_pairing.plist` into PinLock via `HouseArrest`/`AFC`, and provides CLI location tests.
+- [.github/workflows/build-ipa.yml](.github/workflows/build-ipa.yml) — Automated cloud CI compiling `PinLock.ipa`, `PinLock-Setup.exe`, and `PinLock-Setup-macOS`, running unit tests, and publishing GitHub Releases on `v*` tags.

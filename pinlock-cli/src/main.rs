@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,7 +13,11 @@ use idevice::remote_pairing::{
     connect_tls_psk_tunnel_native,
 };
 use idevice::rsd::RsdHandshake;
+use idevice::services::afc::opcode::AfcFopenMode;
+use idevice::services::amfi::AmfiClient;
 use idevice::services::core_device_proxy::CoreDeviceProxy;
+use idevice::services::house_arrest::HouseArrestClient;
+use idevice::services::installation_proxy::InstallationProxyClient;
 use idevice::services::lockdown::LockdownClient;
 use idevice::services::mobile_image_mounter::ImageMounter;
 use idevice::tcp::adapter::Adapter;
@@ -25,6 +31,8 @@ const DTSERVICEHUB_SERVICE: &str = "com.apple.instruments.dtservicehub";
 const RSD_IMAGE_MOUNTER_SERVICE: &str = "com.apple.mobile.mobile_image_mounter.shim.remote";
 const DDI_BASE_URL: &str =
     "https://github.com/doronz88/DeveloperDiskImage/raw/main/PersonalizedImages/Xcode_iOS_DDI_Personalized";
+const PINLOCK_DOCS_DIR: &str = "/Documents/PinLockData";
+const PINLOCK_RP_DEST: &str = "/Documents/PinLockData/rp_pairing.plist";
 
 #[tokio::main]
 async fn main() {
@@ -32,20 +40,44 @@ async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        print_usage();
-        std::process::exit(1);
+    let sub = args.get(1).map(|s| s.as_str());
+
+    if matches!(sub, None | Some("setup") | Some("--no-pause")) {
+        let should_pause = args.len() < 2
+            || (sub == Some("setup") && !args.iter().any(|a| a == "--no-pause"));
+        let res = cmd_setup().await;
+        if let Err(ref e) = res {
+            eprintln!("\n============================================================");
+            eprintln!(" SETUP DID NOT COMPLETE");
+            eprintln!("============================================================");
+            eprintln!("{e}");
+            eprintln!("============================================================\n");
+        }
+        if should_pause {
+            wait_for_enter();
+        }
+        if res.is_err() {
+            std::process::exit(1);
+        }
+        return;
     }
 
-    let res = match args[1].as_str() {
-        "pair" => {
+    let res = match sub {
+        Some("pair") => {
             let out = args
                 .get(2)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("PinLock.rppairing"));
             cmd_pair(&out).await
         }
-        "test-location" => {
+        Some("push") => {
+            let Some(path) = args.get(2).map(PathBuf::from) else {
+                print_usage();
+                std::process::exit(1);
+            };
+            cmd_push(&path).await
+        }
+        Some("test-location") => {
             if args.len() < 4 {
                 print_usage();
                 std::process::exit(1);
@@ -55,7 +87,7 @@ async fn main() {
             let hold_secs: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(15);
             cmd_test_location(lat, lng, hold_secs).await
         }
-        "test-rp" => {
+        Some("test-rp") => {
             if args.len() < 7 {
                 print_usage();
                 std::process::exit(1);
@@ -80,50 +112,311 @@ async fn main() {
     }
 }
 
+fn wait_for_enter() {
+    print!("Press Enter to close...");
+    let _ = io::stdout().flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+}
+
 fn print_usage() {
-    eprintln!("PinLock USB Companion CLI");
+    eprintln!("PinLock Setup & USB Companion Tool");
     eprintln!("Usage:");
-    eprintln!("  pinlock-cli pair [output_path.rppairing]");
-    eprintln!("  pinlock-cli test-location <lat> <lng> [hold_secs=15]");
-    eprintln!("  pinlock-cli test-rp <file.rppairing> <ip> <port> <lat> <lng> [hold_secs=10]");
+    eprintln!("  PinLock-Setup                              (1-click setup: pair + push to iPhone)");
+    eprintln!("  PinLock-Setup setup [--no-pause]           (same as default)");
+    eprintln!("  PinLock-Setup push <file.rppairing>        (push existing pairing file into PinLock)");
+    eprintln!("  PinLock-Setup pair [output_path.rppairing] (generate .rppairing file only)");
+    eprintln!("  PinLock-Setup test-location <lat> <lng> [hold_secs=15]");
+    eprintln!("  PinLock-Setup test-rp <file.rppairing> <ip> <port> <lat> <lng> [hold_secs=10]");
+}
+
+fn default_pairing_backup_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("PinLock.rppairing");
+        }
+    }
+    PathBuf::from("PinLock.rppairing")
 }
 
 async fn connect_usb() -> Result<UsbmuxdProvider, String> {
-    let addr = UsbmuxdAddr::from_env_var().map_err(|e| format!("usbmuxd addr error: {e}"))?;
+    let addr = UsbmuxdAddr::from_env_var().map_err(|e| format!("usbmuxd address error: {e}"))?;
     let mut mux = addr
         .connect(0)
         .await
-        .map_err(|e| format!("Failed connecting to usbmuxd (ensure iTunes/Apple Mobile Device Service is running): {e:?}"))?;
+        .map_err(|e| {
+            format!(
+                "Could not talk to Apple's USB service (usbmuxd): {e:?}\n\
+                 Fix on Windows: Install the free 'Apple Devices' (or iTunes) app from the Microsoft Store,\n\
+                 open it once, plug in your iPhone, and tap 'Trust' on the iPhone.\n\
+                 Also close 3uTools if it is open."
+            )
+        })?;
 
     let devices = mux
         .get_devices()
         .await
         .map_err(|e| format!("Failed listing USB devices: {e:?}"))?;
 
-    if devices.is_empty() {
-        return Err("No iOS device detected over USB. Unlock the iPhone, trust this PC, and close 3uTools.".to_string());
-    }
-
-    let dev = devices
+    let usb_dev = devices
         .iter()
-        .find(|d| matches!(d.connection_type, Connection::Usb))
-        .unwrap_or(&devices[0]);
+        .find(|d| matches!(d.connection_type, Connection::Usb));
+
+    let Some(dev) = usb_dev.or_else(|| devices.first()) else {
+        return Err(
+            "No iPhone detected over USB.\n\
+             Checklist:\n\
+               1. Plug your iPhone into the PC with a data-capable USB cable.\n\
+               2. Unlock your iPhone and keep the screen awake.\n\
+               3. If iOS asks 'Trust This Computer?', tap Trust and enter your passcode.\n\
+               4. Close 3uTools if open, then run PinLock-Setup again."
+                .to_string(),
+        );
+    };
 
     println!(
-        "Found device UDID={} (id={}, type={:?})",
-        dev.udid, dev.device_id, dev.connection_type
+        "  Connected: UDID={} (connection={:?})",
+        dev.udid, dev.connection_type
     );
-    Ok(dev.to_provider(addr, "PinLockCLI"))
+    Ok(dev.to_provider(addr, "PinLockSetup"))
 }
 
-async fn cmd_pair(out_path: &Path) -> Result<(), String> {
-    let provider = connect_usb().await?;
-    println!("Connecting to RemotePairing service over USB...");
-    println!("If your iPhone prompts to Allow/Trust or asks for your passcode, confirm it now.");
+fn find_pinlock_bundle_id(apps: &HashMap<String, plist::Value>) -> Option<String> {
+    if apps.contains_key("com.vemast.pinlock") {
+        return Some("com.vemast.pinlock".to_string());
+    }
 
-    let service = RemotePairingLockdownService::connect(&provider)
+    let mut pref_matches: Vec<String> = apps
+        .keys()
+        .filter(|id| id.to_ascii_lowercase().starts_with("com.vemast.pinlock"))
+        .cloned()
+        .collect();
+    pref_matches.sort();
+    if let Some(first) = pref_matches.into_iter().next() {
+        return Some(first);
+    }
+
+    let mut fallback: Vec<String> = apps
+        .iter()
+        .filter(|(id, val)| {
+            if id.to_ascii_lowercase().contains(".pinlock") {
+                return true;
+            }
+            if let Some(dict) = val.as_dictionary() {
+                for key in ["CFBundleDisplayName", "CFBundleName"] {
+                    if let Some(name) = dict.get(key).and_then(|v| v.as_string()) {
+                        if name.eq_ignore_ascii_case("PinLock") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    fallback.sort();
+    fallback.into_iter().next()
+}
+
+async fn lookup_pinlock_bundle(provider: &UsbmuxdProvider) -> Result<Option<String>, String> {
+    let mut inst = InstallationProxyClient::connect(provider)
         .await
-        .map_err(|e| format!("RemotePairingLockdownService connect failed: {e:?}"))?;
+        .map_err(|e| format!("Could not query installed apps on iPhone: {e:?}"))?;
+    let apps = inst
+        .get_apps(Some("User"), None)
+        .await
+        .map_err(|e| format!("Failed reading installed apps list: {e:?}"))?;
+    Ok(find_pinlock_bundle_id(&apps))
+}
+
+async fn check_device_and_dev_mode(provider: &UsbmuxdProvider) -> Result<(), String> {
+    let mut lockdown = LockdownClient::connect(provider).await.map_err(|e| {
+        format!(
+            "Could not connect to iPhone Lockdown service: {e:?}\n\
+             Unlock your iPhone and tap 'Trust This Computer?' if prompted."
+        )
+    })?;
+
+    let device_name = lockdown
+        .get_value(Some("DeviceName"), None)
+        .await
+        .ok()
+        .and_then(|v| v.as_string().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "iPhone".to_string());
+    let ios_ver = lockdown
+        .get_value(Some("ProductVersion"), None)
+        .await
+        .ok()
+        .and_then(|v| v.as_string().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("  Device: {device_name} (iOS {ios_ver})");
+
+    match AmfiClient::connect(provider).await {
+        Ok(mut amfi) => match amfi.get_developer_mode_status().await {
+            Ok(true) => {
+                println!("  Developer Mode: ON");
+            }
+            Ok(false) => {
+                let _ = amfi.reveal_developer_mode_option_in_ui().await;
+                return Err(
+                    "Developer Mode is OFF on this iPhone.\n\
+                     How to turn it on:\n\
+                       1. On the iPhone, open Settings -> Privacy & Security -> Developer Mode.\n\
+                       2. Toggle Developer Mode ON (iPhone will restart).\n\
+                       3. After restarting, unlock the iPhone and tap 'Turn On' on the confirmation popup.\n\
+                       4. Re-run PinLock-Setup."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                println!("  Developer Mode check skipped ({e:?}); continuing.");
+            }
+        },
+        Err(e) => {
+            println!("  Developer Mode check unavailable ({e:?}); continuing.");
+        }
+    }
+
+    Ok(())
+}
+
+async fn push_pairing_bytes(
+    provider: &UsbmuxdProvider,
+    bundle_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let house_arrest = HouseArrestClient::connect(provider)
+        .await
+        .map_err(|e| format!("Failed connecting to iOS HouseArrest service: {e:?}"))?;
+
+    let mut afc = house_arrest
+        .vend_documents(bundle_id)
+        .await
+        .map_err(|e| format!("Could not open PinLock Documents folder ({bundle_id}): {e:?}"))?;
+
+    if let Err(e) = afc.mk_dir(PINLOCK_DOCS_DIR).await {
+        // Ignore directory-already-exists; inspect /Documents if something else failed later.
+        let _ = e;
+    }
+
+    let mut fd = afc
+        .open(PINLOCK_RP_DEST, AfcFopenMode::WrOnly)
+        .await
+        .map_err(|e| {
+            format!("Failed opening {PINLOCK_RP_DEST} inside {bundle_id}: {e:?}")
+        })?;
+
+    fd.write_entire(bytes)
+        .await
+        .map_err(|e| format!("Failed writing pairing file to iPhone: {e:?}"))?;
+
+    fd.close()
+        .await
+        .map_err(|e| format!("Failed closing file on iPhone: {e:?}"))?;
+
+    let info = afc
+        .get_file_info(PINLOCK_RP_DEST)
+        .await
+        .map_err(|e| format!("Failed verifying written file on iPhone: {e:?}"))?;
+
+    if info.size != bytes.len() {
+        return Err(format!(
+            "Verification size mismatch: wrote {} bytes but iPhone reports {} bytes",
+            bytes.len(),
+            info.size
+        ));
+    }
+
+    println!("  Verified {} bytes inside {bundle_id}{PINLOCK_RP_DEST}", info.size);
+    Ok(())
+}
+
+async fn cmd_setup() -> Result<(), String> {
+    println!("============================================================");
+    println!(" PinLock 1-Click Setup");
+    println!("============================================================\n");
+
+    println!("[1/5] Looking for your iPhone over USB...");
+    let provider = connect_usb().await?;
+
+    println!("[2/5] Checking iOS version & Developer Mode...");
+    check_device_and_dev_mode(&provider).await?;
+
+    println!("[3/5] Checking if PinLock is installed on this iPhone...");
+    let bundle_id = lookup_pinlock_bundle(&provider).await?;
+    match &bundle_id {
+        Some(id) => println!("  Found PinLock app: {id}"),
+        None => println!("  Note: PinLock app is not installed yet (will still generate backup file)."),
+    }
+
+    println!("[4/5] Creating iOS Remote Pairing file...");
+    println!("  (If your iPhone asks to Allow/Trust or enter your passcode, confirm it now.)");
+    let backup_path = default_pairing_backup_path();
+    let bytes = generate_and_save_pairing(&provider, &backup_path).await?;
+    println!("  Saved local backup: {}", backup_path.display());
+
+    println!("[5/5] Sending pairing file directly into PinLock...");
+    match bundle_id {
+        Some(ref id) => {
+            push_pairing_bytes(&provider, id, &bytes).await?;
+            println!("\n============================================================");
+            println!(" ALL DONE!");
+            println!("============================================================");
+            println!(" Your iPhone is now paired! Do NOT share {}.", backup_path.display());
+            println!("\n Next steps on your iPhone:");
+            println!("   1. Open PinLock (Settings should already show 'Device Pairing: Ready').");
+            println!("   2. Tap 'Send Config to WireGuard' -> import it in WireGuard.");
+            println!("   3. Switch PinLock ON inside WireGuard and tap Lock Location Here!");
+            println!("============================================================\n");
+        }
+        None => {
+            println!("\n============================================================");
+            println!(" PAIRING FILE CREATED, BUT PINLOCK APP WAS NOT FOUND");
+            println!("============================================================");
+            println!(" Saved: {}", backup_path.display());
+            println!("\n Fix:");
+            println!("   1. Open iLoader on your PC -> click 'Import IPA' -> pick PinLock.ipa.");
+            println!("   2. On iPhone: Settings -> General -> VPN & Device Management -> Trust it.");
+            println!("   3. Either double-click PinLock-Setup again OR copy {} to iPhone Files.", backup_path.display());
+            println!("============================================================\n");
+        }
+    }
+
+    Ok(())
+}
+
+async fn cmd_push(rp_path: &Path) -> Result<(), String> {
+    let bytes = tokio::fs::read(rp_path)
+        .await
+        .map_err(|e| format!("Failed reading {}: {e}", rp_path.display()))?;
+    RpPairingFile::from_bytes(&bytes)
+        .map_err(|e| format!("{} is not a valid Remote Pairing file: {e:?}", rp_path.display()))?;
+
+    let provider = connect_usb().await?;
+    check_device_and_dev_mode(&provider).await?;
+    let bundle_id = lookup_pinlock_bundle(&provider).await?.ok_or_else(|| {
+        "PinLock is not installed on this iPhone yet. Install PinLock.ipa via iLoader first."
+            .to_string()
+    })?;
+    println!("Found PinLock bundle: {bundle_id}");
+    push_pairing_bytes(&provider, &bundle_id, &bytes).await?;
+    println!("SUCCESS: Pushed {} directly into {bundle_id}!", rp_path.display());
+    Ok(())
+}
+
+async fn generate_and_save_pairing(
+    provider: &UsbmuxdProvider,
+    out_path: &Path,
+) -> Result<Vec<u8>, String> {
+    let service = RemotePairingLockdownService::connect(provider)
+        .await
+        .map_err(|e| {
+            format!(
+                "RemotePairingLockdownService connect failed: {e:?}\n\
+                 Make sure the iPhone is unlocked, trusted, and on iOS 17+."
+            )
+        })?;
 
     let mut client = service
         .into_client("PinLock")
@@ -133,7 +426,12 @@ async fn cmd_pair(out_path: &Path) -> Result<(), String> {
     client
         .connect(&mut rp_file, || async { "000000".to_string() })
         .await
-        .map_err(|e| format!("Remote Pairing failed: {e:?}"))?;
+        .map_err(|e| {
+            format!(
+                "Remote Pairing handshake failed: {e:?}\n\
+                 Unlock the iPhone, accept any Allow/Passcode prompt, and try again."
+            )
+        })?;
 
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -145,8 +443,19 @@ async fn cmd_pair(out_path: &Path) -> Result<(), String> {
         .await
         .map_err(|e| format!("Failed writing pairing file: {e:?}"))?;
 
+    tokio::fs::read(out_path)
+        .await
+        .map_err(|e| format!("Failed reading back pairing file: {e}"))
+}
+
+async fn cmd_pair(out_path: &Path) -> Result<(), String> {
+    let provider = connect_usb().await?;
+    println!("Connecting to RemotePairing service over USB...");
+    println!("If your iPhone prompts to Allow/Trust or asks for your passcode, confirm it now.");
+
+    let _bytes = generate_and_save_pairing(&provider, out_path).await?;
     println!("SUCCESS: Saved Remote Pairing file to {}", out_path.display());
-    println!("Copy this file to the iPhone's Files app and import it in PinLock -> Setup.");
+    println!("You can also auto-install it with: PinLock-Setup push {}", out_path.display());
     Ok(())
 }
 
@@ -472,4 +781,49 @@ async fn ensure_ddi_cached(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("write {name}: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_entry(display_name: &str) -> plist::Value {
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleDisplayName".to_string(),
+            plist::Value::String(display_name.to_string()),
+        );
+        plist::Value::Dictionary(dict)
+    }
+
+    #[test]
+    fn find_bundle_prefers_exact_and_matches_team_suffix() {
+        let mut apps = HashMap::new();
+        apps.insert("com.example.other".to_string(), app_entry("Other"));
+        apps.insert("com.vemast.pinlock.9XYZ123456".to_string(), app_entry("PinLock"));
+        assert_eq!(
+            find_pinlock_bundle_id(&apps),
+            Some("com.vemast.pinlock.9XYZ123456".to_string())
+        );
+
+        apps.insert("com.vemast.pinlock".to_string(), app_entry("PinLock"));
+        assert_eq!(
+            find_pinlock_bundle_id(&apps),
+            Some("com.vemast.pinlock".to_string())
+        );
+    }
+
+    #[test]
+    fn find_bundle_falls_back_to_display_name_and_none() {
+        let mut apps = HashMap::new();
+        apps.insert("com.other.vendor.app".to_string(), app_entry("PinLock"));
+        assert_eq!(
+            find_pinlock_bundle_id(&apps),
+            Some("com.other.vendor.app".to_string())
+        );
+
+        apps.clear();
+        apps.insert("com.example.unrelated".to_string(), app_entry("Maps"));
+        assert_eq!(find_pinlock_bundle_id(&apps), None);
+    }
 }

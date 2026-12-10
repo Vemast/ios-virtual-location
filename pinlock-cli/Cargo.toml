@@ -16,6 +16,9 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "location_simulation",
     "mobile_image_mounter",
     "tss",
+    "house_arrest",
+    "installation_proxy",
+    "amfi",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "fs", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
