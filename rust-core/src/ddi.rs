@@ -43,12 +43,12 @@ pub fn has_cached_ddi(data_dir: &Path) -> bool {
     })
 }
 
-pub async fn download_ddi_if_needed(data_dir: &Path) -> Result<(), String> {
-    if has_cached_ddi(data_dir) {
+pub async fn download_ddi_if_needed(data_dir: PathBuf) -> Result<(), String> {
+    if has_cached_ddi(&data_dir) {
         return Ok(());
     }
 
-    let dir = ddi_dir(data_dir);
+    let dir = ddi_dir(&data_dir);
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| format!("failed to create DDI cache dir: {e}"))?;
@@ -117,11 +117,11 @@ pub async fn download_ddi_if_needed(data_dir: &Path) -> Result<(), String> {
 }
 
 pub async fn ensure_personalized_ddi_mounted(
-    provider: &TcpProvider,
-    data_dir: &Path,
+    provider: TcpProvider,
+    data_dir: PathBuf,
 ) -> Result<(), String> {
     {
-        let mut mounter = ImageMounter::connect(provider)
+        let mut mounter = ImageMounter::connect(&provider)
             .await
             .map_err(|e| format!("failed to connect mobile_image_mounter: {e}"))?;
         if mounter.lookup_image("Personalized").await.is_ok() {
@@ -131,11 +131,11 @@ pub async fn ensure_personalized_ddi_mounted(
     }
 
     log_info("Personalized DDI not mounted; querying device ECID...");
-    let ecid = query_unique_chip_id(provider).await?;
+    let ecid = query_unique_chip_id(&provider).await?;
 
-    download_ddi_if_needed(data_dir).await?;
+    download_ddi_if_needed(data_dir.clone()).await?;
 
-    let dir = ddi_dir(data_dir);
+    let dir = ddi_dir(&data_dir);
     let image = tokio::fs::read(dir.join("Image.dmg"))
         .await
         .map_err(|e| format!("failed reading Image.dmg: {e}"))?;
@@ -147,12 +147,12 @@ pub async fn ensure_personalized_ddi_mounted(
         .map_err(|e| format!("failed reading BuildManifest.plist: {e}"))?;
 
     log_info("Mounting Personalized DDI via Apple TSS...");
-    let mut mounter = ImageMounter::connect(provider)
+    let mut mounter = ImageMounter::connect(&provider)
         .await
         .map_err(|e| format!("failed reconnecting mobile_image_mounter: {e}"))?;
 
     mounter
-        .mount_personalized(provider, image, trust_cache, &build_manifest, None, ecid)
+        .mount_personalized(&provider, image, trust_cache, &build_manifest, None, ecid)
         .await
         .map_err(|e| format!("failed mounting Personalized DDI: {e}"))?;
 

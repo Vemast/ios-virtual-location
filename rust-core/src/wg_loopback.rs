@@ -148,7 +148,7 @@ pub struct WgReflectorHandle {
 }
 
 impl WgReflectorHandle {
-    pub async fn start(keys: &WgKeyBundle, bind_port: u16) -> Result<Self, String> {
+    pub async fn start(keys: WgKeyBundle, bind_port: u16) -> Result<Self, String> {
         let server_priv = keys.decode_server_private()?;
         let client_pub = keys.decode_client_public()?;
         let mut tunn = Tunn::new(server_priv, client_pub, None, Some(25), 0, None);
@@ -332,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn end_to_end_boringtun_reflector_roundtrip() {
         let bundle = WgKeyBundle::generate();
-        let reflector = WgReflectorHandle::start(&bundle, 0)
+        let reflector = WgReflectorHandle::start(bundle.clone(), 0)
             .await
             .expect("reflector failed to bind");
         let server_addr: SocketAddr = format!("127.0.0.1:{}", reflector.port).parse().unwrap();

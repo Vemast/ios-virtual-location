@@ -84,6 +84,7 @@ pub fn init_engine(data_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     std::fs::create_dir_all(data_dir)
@@ -132,7 +133,7 @@ pub fn init_engine(data_dir: &Path) -> Result<(), String> {
 
     eng.rt.spawn(async move {
         if config.use_internal_wg {
-            let _ = start_wg_inner(&keys_clone, &wg_clone, &shared_clone).await;
+            let _ = start_wg_inner(keys_clone.clone(), wg_clone.clone(), shared_clone.clone()).await;
         }
         supervisor_loop(dir_clone, keys_clone, wg_clone, shared_clone, cmd_rx).await;
     });
@@ -157,7 +158,6 @@ impl PinLockEngine {
     }
 
     pub fn save_pairing_file(&self, bytes: &[u8]) -> Result<(), String> {
-        // Validate pairing plist before persisting
         PairingFile::from_bytes(bytes)
             .map_err(|e| format!("invalid .mobiledevicepairing file: {e}"))?;
         std::fs::write(self.pairing_path(), bytes)
@@ -208,20 +208,24 @@ impl PinLockEngine {
         let wg_handle = self.wg_handle.clone();
         let shared = self.shared.clone();
         self.rt
-            .block_on(async move { start_wg_inner(&keys, &wg_handle, &shared).await })
+            .block_on(async move { start_wg_inner(keys, wg_handle, shared).await })
     }
 
     pub fn stop_wg(&self) -> Result<(), String> {
         let wg_handle = self.wg_handle.clone();
         let shared = self.shared.clone();
         self.rt.block_on(async move {
-            stop_wg_inner(&wg_handle, &shared).await;
+            stop_wg_inner(wg_handle, shared).await;
         });
         Ok(())
     }
 
     pub fn lock_location(&self, lat: f64, lng: f64) -> Result<(), String> {
-        if !lat.is_finite() || !lng.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        if !lat.is_finite()
+            || !lng.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lng)
+        {
             return Err("invalid GPS coordinates".to_string());
         }
         if !self.has_pairing_file() {
@@ -240,12 +244,11 @@ impl PinLockEngine {
 
     pub fn download_ddi(&self) -> Result<(), String> {
         let dir = self.data_dir.clone();
-        self.rt
-            .spawn(async move {
-                if let Err(e) = download_ddi_if_needed(&dir).await {
-                    log_info(format!("DDI download error: {e}"));
-                }
-            });
+        self.rt.spawn(async move {
+            if let Err(e) = download_ddi_if_needed(dir).await {
+                log_info(format!("DDI download error: {e}"));
+            }
+        });
         Ok(())
     }
 
@@ -254,15 +257,20 @@ impl PinLockEngine {
     }
 
     pub fn status_json(&self) -> String {
-        let snap = self.shared.lock().ok().map(|s| s.clone()).unwrap_or_else(|| SharedState {
-            state: "error".into(),
-            message: "state lock error".into(),
-            locked_lat: None,
-            locked_lng: None,
-            wg_running: false,
-            wg_port: DEFAULT_WG_PORT,
-            config: PersistedConfig::default(),
-        });
+        let snap = self
+            .shared
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_else(|| SharedState {
+                state: "error".into(),
+                message: "state lock error".into(),
+                locked_lat: None,
+                locked_lng: None,
+                wg_running: false,
+                wg_port: DEFAULT_WG_PORT,
+                config: PersistedConfig::default(),
+            });
 
         let out = EngineStatus {
             state: snap.state,
@@ -281,15 +289,15 @@ impl PinLockEngine {
 }
 
 async fn start_wg_inner(
-    keys: &WgKeyBundle,
-    wg_handle: &Arc<AsyncMutex<Option<WgReflectorHandle>>>,
-    shared: &Arc<Mutex<SharedState>>,
+    keys: WgKeyBundle,
+    wg_handle: Arc<AsyncMutex<Option<WgReflectorHandle>>>,
+    shared: Arc<Mutex<SharedState>>,
 ) -> Result<(), String> {
     let mut guard = wg_handle.lock().await;
     if guard.is_some() {
         return Ok(());
     }
-    let handle = match WgReflectorHandle::start(keys, DEFAULT_WG_PORT).await {
+    let handle = match WgReflectorHandle::start(keys.clone(), DEFAULT_WG_PORT).await {
         Ok(h) => h,
         Err(e) => {
             log_info(format!("Primary port {DEFAULT_WG_PORT} busy ({e}), trying fallback"));
@@ -306,8 +314,8 @@ async fn start_wg_inner(
 }
 
 async fn stop_wg_inner(
-    wg_handle: &Arc<AsyncMutex<Option<WgReflectorHandle>>>,
-    shared: &Arc<Mutex<SharedState>>,
+    wg_handle: Arc<AsyncMutex<Option<WgReflectorHandle>>>,
+    shared: Arc<Mutex<SharedState>>,
 ) {
     let existing = wg_handle.lock().await.take();
     if let Some(h) = existing {
@@ -357,7 +365,7 @@ async fn supervisor_loop(
                 }
                 Some(EngineCmd::Reset) => {
                     let cfg = current_config(&shared);
-                    let _ = one_shot_clear(&data_dir, &cfg).await;
+                    let _ = one_shot_clear(data_dir.clone(), cfg).await;
                     update_status(&shared, "idle", "Location reset to real GPS", None, None);
                 }
                 None => break,
@@ -365,7 +373,6 @@ async fn supervisor_loop(
             continue;
         }
 
-        // Drain queued commands so we always lock the most recent pin
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCmd::Lock { lat, lng } => target = Some((lat, lng)),
@@ -380,33 +387,61 @@ async fn supervisor_loop(
 
         let cfg = current_config(&shared);
         if cfg.use_internal_wg {
-            update_status(&shared, "starting_vpn", "Starting local WireGuard listener...", Some(lat), Some(lng));
-            if let Err(e) = start_wg_inner(&wg_keys, &wg_handle, &shared).await {
+            update_status(
+                &shared,
+                "starting_vpn",
+                "Starting local WireGuard listener...",
+                Some(lat),
+                Some(lng),
+            );
+            if let Err(e) = start_wg_inner(wg_keys.clone(), wg_handle.clone(), shared.clone()).await {
                 log_info(format!("WireGuard error: {e}"));
-                update_status(&shared, "error", format!("WireGuard error: {e}"), Some(lat), Some(lng));
-                if wait_or_cancel(Duration::from_secs(3), &mut cmd_rx, &mut target).await {
-                    continue;
-                }
+                update_status(
+                    &shared,
+                    "error",
+                    format!("WireGuard error: {e}"),
+                    Some(lat),
+                    Some(lng),
+                );
+                target = wait_or_cancel(Duration::from_secs(3), &mut cmd_rx, target).await;
                 continue;
             }
         }
 
-        match run_location_session(&data_dir, &cfg, &shared, &mut target, &mut cmd_rx).await {
+        match run_location_session(
+            data_dir.clone(),
+            cfg,
+            shared.clone(),
+            (lat, lng),
+            &mut cmd_rx,
+        )
+        .await
+        {
             SessionOutcome::ResetRequested => {
                 target = None;
                 update_status(&shared, "idle", "Location reset to real GPS", None, None);
             }
             SessionOutcome::ChannelClosed => break,
-            SessionOutcome::Disconnected(err) => {
+            SessionOutcome::Disconnected { err, latest_target } => {
+                target = latest_target;
                 log_info(format!("Session disconnected: {err}"));
                 if target.is_some() {
-                    let hint = if err.contains("Timed out") || err.contains("refused") || err.contains("10.7.0.1") {
+                    let hint = if err.contains("Timed out")
+                        || err.contains("refused")
+                        || err.contains("10.7.0.1")
+                    {
                         format!("{err} — ensure WireGuard is ON")
                     } else {
                         err
                     };
-                    update_status(&shared, "error", hint, target.map(|t| t.0), target.map(|t| t.1));
-                    let _ = wait_or_cancel(Duration::from_secs(3), &mut cmd_rx, &mut target).await;
+                    update_status(
+                        &shared,
+                        "error",
+                        hint,
+                        target.map(|t| t.0),
+                        target.map(|t| t.1),
+                    );
+                    target = wait_or_cancel(Duration::from_secs(3), &mut cmd_rx, target).await;
                 }
             }
         }
@@ -415,30 +450,31 @@ async fn supervisor_loop(
 
 enum SessionOutcome {
     ResetRequested,
-    Disconnected(String),
+    Disconnected {
+        err: String,
+        latest_target: Option<(f64, f64)>,
+    },
     ChannelClosed,
 }
 
 async fn wait_or_cancel(
     dur: Duration,
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
-    target: &mut Option<(f64, f64)>,
-) -> bool {
+    mut target: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
     let sleep = tokio::time::sleep(dur);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return false,
+            _ = &mut sleep => return target,
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(EngineCmd::Lock { lat, lng }) => {
-                        *target = Some((lat, lng));
+                        target = Some((lat, lng));
                     }
-                    Some(EngineCmd::Reset) => {
-                        *target = None;
-                        return true;
+                    Some(EngineCmd::Reset) | None => {
+                        return None;
                     }
-                    None => return true,
                 }
             }
         }
@@ -465,16 +501,16 @@ fn load_provider(data_dir: &Path, cfg: &PersistedConfig) -> Result<TcpProvider, 
 }
 
 async fn connect_location_client(
-    data_dir: &Path,
-    cfg: &PersistedConfig,
-    shared: &Arc<Mutex<SharedState>>,
+    data_dir: PathBuf,
+    cfg: PersistedConfig,
+    shared: Arc<Mutex<SharedState>>,
     lat: f64,
     lng: f64,
 ) -> Result<RemoteServerClient<Box<dyn ReadWrite>>, String> {
-    let provider = load_provider(data_dir, cfg)?;
+    let provider = load_provider(&data_dir, &cfg)?;
 
     update_status(
-        shared,
+        &shared,
         "connecting",
         format!("Connecting to iOS at {}:{}...", cfg.device_ip, LOCKDOWN_PORT),
         Some(lat),
@@ -482,7 +518,6 @@ async fn connect_location_client(
     );
     log_info(format!("Connecting to {}:{}", cfg.device_ip, LOCKDOWN_PORT));
 
-    // Verify TCP reachability quickly before full CoreDevice flow
     let probe_addr = format!("{}:{}", cfg.device_ip, LOCKDOWN_PORT);
     match timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&probe_addr)).await {
         Ok(Ok(stream)) => drop(stream),
@@ -491,16 +526,18 @@ async fn connect_location_client(
     }
 
     update_status(
-        shared,
+        &shared,
         "mounting_ddi",
         "Checking Personalized Developer Disk Image...",
         Some(lat),
         Some(lng),
     );
-    ensure_personalized_ddi_mounted(&provider, data_dir).await?;
+    ensure_personalized_ddi_mounted(provider, data_dir.clone()).await?;
+
+    let provider = load_provider(&data_dir, &cfg)?;
 
     update_status(
-        shared,
+        &shared,
         "connecting",
         "Opening CoreDevice / RemoteXPC tunnel...",
         Some(lat),
@@ -563,20 +600,30 @@ async fn send_dtx_handshake(remote: &mut RemoteServerClient<Box<dyn ReadWrite>>)
 }
 
 async fn run_location_session(
-    data_dir: &Path,
-    cfg: &PersistedConfig,
-    shared: &Arc<Mutex<SharedState>>,
-    target: &mut Option<(f64, f64)>,
+    data_dir: PathBuf,
+    cfg: PersistedConfig,
+    shared: Arc<Mutex<SharedState>>,
+    initial_target: (f64, f64),
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
 ) -> SessionOutcome {
-    let (mut cur_lat, mut cur_lng) = match *target {
-        Some(coords) => coords,
-        None => return SessionOutcome::ResetRequested,
-    };
+    let (mut cur_lat, mut cur_lng) = initial_target;
 
-    let mut remote = match connect_location_client(data_dir, cfg, shared, cur_lat, cur_lng).await {
+    let mut remote = match connect_location_client(
+        data_dir,
+        cfg,
+        shared.clone(),
+        cur_lat,
+        cur_lng,
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(e) => return SessionOutcome::Disconnected(e),
+        Err(err) => {
+            return SessionOutcome::Disconnected {
+                err,
+                latest_target: Some((cur_lat, cur_lng)),
+            }
+        }
     };
 
     let mut loc_sim = match timeout(
@@ -586,35 +633,61 @@ async fn run_location_session(
     .await
     {
         Ok(Ok(c)) => c,
-        Ok(Err(e)) => return SessionOutcome::Disconnected(format!("LocationSimulation open failed: {e}")),
-        Err(_) => return SessionOutcome::Disconnected("Timed out opening LocationSimulation channel".into()),
+        Ok(Err(e)) => {
+            return SessionOutcome::Disconnected {
+                err: format!("LocationSimulation open failed: {e}"),
+                latest_target: Some((cur_lat, cur_lng)),
+            }
+        }
+        Err(_) => {
+            return SessionOutcome::Disconnected {
+                err: "Timed out opening LocationSimulation channel".into(),
+                latest_target: Some((cur_lat, cur_lng)),
+            }
+        }
     };
 
     match timeout(Duration::from_secs(8), loc_sim.set(cur_lat, cur_lng)).await {
         Ok(Ok(())) => {
             log_info(format!("Location locked at ({cur_lat:.6}, {cur_lng:.6})"));
             update_status(
-                shared,
+                &shared,
                 "locked",
                 format!("Locked at {cur_lat:.5}, {cur_lng:.5}"),
                 Some(cur_lat),
                 Some(cur_lng),
             );
         }
-        Ok(Err(e)) => return SessionOutcome::Disconnected(format!("Failed setting location: {e}")),
-        Err(_) => return SessionOutcome::Disconnected("Timed out setting location".into()),
+        Ok(Err(e)) => {
+            return SessionOutcome::Disconnected {
+                err: format!("Failed setting location: {e}"),
+                latest_target: Some((cur_lat, cur_lng)),
+            }
+        }
+        Err(_) => {
+            return SessionOutcome::Disconnected {
+                err: "Timed out setting location".into(),
+                latest_target: Some((cur_lat, cur_lng)),
+            }
+        }
     }
 
     let mut keepalive = interval(Duration::from_secs(45));
-    keepalive.tick().await; // consume initial immediate tick
+    keepalive.tick().await;
 
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
                 match timeout(Duration::from_secs(6), loc_sim.set(cur_lat, cur_lng)).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(e)) => return SessionOutcome::Disconnected(format!("Keepalive failed: {e}")),
-                    Err(_) => return SessionOutcome::Disconnected("Keepalive timed out".into()),
+                    Ok(Err(e)) => return SessionOutcome::Disconnected {
+                        err: format!("Keepalive failed: {e}"),
+                        latest_target: Some((cur_lat, cur_lng)),
+                    },
+                    Err(_) => return SessionOutcome::Disconnected {
+                        err: "Keepalive timed out".into(),
+                        latest_target: Some((cur_lat, cur_lng)),
+                    },
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -622,20 +695,25 @@ async fn run_location_session(
                     Some(EngineCmd::Lock { lat, lng }) => {
                         cur_lat = lat;
                         cur_lng = lng;
-                        *target = Some((lat, lng));
                         match timeout(Duration::from_secs(6), loc_sim.set(lat, lng)).await {
                             Ok(Ok(())) => {
                                 log_info(format!("Moved locked location to ({lat:.6}, {lng:.6})"));
                                 update_status(
-                                    shared,
+                                    &shared,
                                     "locked",
                                     format!("Locked at {lat:.5}, {lng:.5}"),
                                     Some(lat),
                                     Some(lng),
                                 );
                             }
-                            Ok(Err(e)) => return SessionOutcome::Disconnected(format!("Move location failed: {e}")),
-                            Err(_) => return SessionOutcome::Disconnected("Timed out updating location".into()),
+                            Ok(Err(e)) => return SessionOutcome::Disconnected {
+                                err: format!("Move location failed: {e}"),
+                                latest_target: Some((lat, lng)),
+                            },
+                            Err(_) => return SessionOutcome::Disconnected {
+                                err: "Timed out updating location".into(),
+                                latest_target: Some((lat, lng)),
+                            },
                         }
                     }
                     Some(EngineCmd::Reset) => {
@@ -653,8 +731,8 @@ async fn run_location_session(
     }
 }
 
-async fn one_shot_clear(data_dir: &Path, cfg: &PersistedConfig) -> Result<(), String> {
-    let provider = load_provider(data_dir, cfg)?;
+async fn one_shot_clear(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), String> {
+    let provider = load_provider(&data_dir, &cfg)?;
     let proxy = timeout(Duration::from_secs(5), CoreDeviceProxy::connect(&provider))
         .await
         .map_err(|_| "timeout".to_string())?
