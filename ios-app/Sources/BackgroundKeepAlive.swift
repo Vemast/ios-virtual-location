@@ -19,12 +19,20 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         locationManager.authorizationStatus
     }
 
+    var cachedRealLocation: CLLocation? {
+        guard let location = locationManager.location,
+              location.horizontalAccuracy > 0,
+              location.sourceInformation?.isSimulatedBySoftware != true
+        else { return nil }
+        return location
+    }
+
     override init() {
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.distanceFilter = kCLDistanceFilterNone
-        locationManager.activityType = .otherNavigation
+        locationManager.activityType = .other
         locationManager.pausesLocationUpdatesAutomatically = false
     }
 
@@ -39,14 +47,18 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         refreshTask?.cancel()
         locationManager.stopUpdatingLocation()
         refreshTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
+            try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
-            self.locationManager.desiredAccuracy = kCLLocationAccuracyBest
+            self.locationManager.activityType = .other
+            self.locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
             let auth = self.locationManager.authorizationStatus
             if auth == .authorizedAlways || auth == .authorizedWhenInUse {
                 self.locationManager.startUpdatingLocation()
                 self.locationManager.requestLocation()
             }
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled else { return }
+            self.locationManager.desiredAccuracy = kCLLocationAccuracyBest
         }
     }
 
@@ -55,6 +67,7 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         case .notDetermined:
             locationManager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse:
+            locationManager.startUpdatingLocation()
             locationManager.requestAlwaysAuthorization()
         case .authorizedAlways:
             locationManager.startUpdatingLocation()
@@ -81,6 +94,7 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         if locationManager.authorizationStatus == .authorizedAlways
             || locationManager.authorizationStatus == .authorizedWhenInUse
         {
+            locationManager.activityType = .otherNavigation
             locationManager.allowsBackgroundLocationUpdates = true
             locationManager.startUpdatingLocation()
         }
@@ -88,6 +102,7 @@ final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
 
     private func stopBackgroundLocationUpdates() {
         locationManager.allowsBackgroundLocationUpdates = false
+        locationManager.activityType = .other
         if locationManager.authorizationStatus == .authorizedAlways
             || locationManager.authorizationStatus == .authorizedWhenInUse
         {

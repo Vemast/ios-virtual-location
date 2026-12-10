@@ -36,7 +36,8 @@ final class PinLockStore {
     @ObservationIgnored private let onboardingKey = "pinlock.hasSeenOnboarding.v1"
     @ObservationIgnored private let lastRealLocationKey = "pinlock.lastRealLocation.v1"
     @ObservationIgnored private var lastRealCoordinate: StoredRealLocation?
-    @ObservationIgnored private var ignoreRealLocationUntil: Date = .distantPast
+    @ObservationIgnored private var lastLockedCoordinate: CLLocationCoordinate2D?
+    @ObservationIgnored private var lastResetAt: Date = .distantPast
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var geocodeTask: Task<Void, Never>?
 
@@ -59,6 +60,9 @@ final class PinLockStore {
         loadFavorites()
         loadLastRealCoordinate()
         wireCallbacks()
+        if let cached = keepAlive.cachedRealLocation {
+            recordRealLocationIfValid(cached)
+        }
         keepAlive.requestLocationPermission()
         bonjour.start()
         networkMonitor.start()
@@ -135,7 +139,7 @@ final class PinLockStore {
         case "pairing":
             return "Check iOS prompt and tap Allow"
         case "resetting":
-            return "Restoring real location…"
+            return "Returning to real GPS (~2s)…"
         case "error":
             return friendlyErrorAdvice
         default:
@@ -221,7 +225,7 @@ final class PinLockStore {
         {
             status = decoded
             let keepAliveStates: Set<String> = [
-                "starting_vpn", "connecting", "mounting_ddi", "reconnecting", "locked", "error"
+                "starting_vpn", "connecting", "mounting_ddi", "reconnecting", "locked", "resetting", "error"
             ]
             keepAlive.setKeepAliveActive(keepAliveStates.contains(decoded.state))
 
@@ -384,15 +388,21 @@ final class PinLockStore {
 
         let wasLocked = isLocked
         selectionHaptic += 1
+        if let cached = keepAlive.cachedRealLocation {
+            recordRealLocationIfValid(cached)
+        }
         keepAlive.requestLocationPermission()
         let rc = pinlock_lock_location(coord.latitude, coord.longitude)
         if rc != 0 {
             errorHaptic += 1
             showToast("Could Not Start Lock", subtitle: "Open Settings to verify setup", icon: "xmark.circle.fill", style: .error)
-        } else if !wasLocked {
-            showToast("Locking Location…", subtitle: "Connecting through WireGuard tunnel", icon: "lock.rotation", style: .info)
         } else {
-            showToast("Pin Moved", subtitle: selectedPlaceName ?? String(format: "%.4f, %.4f", coord.latitude, coord.longitude), icon: "mappin.and.ellipse", style: .info)
+            lastLockedCoordinate = coord
+            if !wasLocked {
+                showToast("Locking Location…", subtitle: "Connecting through WireGuard tunnel", icon: "lock.rotation", style: .info)
+            } else {
+                showToast("Pin Moved", subtitle: selectedPlaceName ?? String(format: "%.4f, %.4f", coord.latitude, coord.longitude), icon: "mappin.and.ellipse", style: .info)
+            }
         }
         refreshNow()
     }
@@ -406,11 +416,11 @@ final class PinLockStore {
     }
 
     private func performReset(force: Bool) {
-        ignoreRealLocationUntil = Date().addingTimeInterval(3.0)
+        lastResetAt = Date()
         liveCoordinate = nil
 
         let validAnchor: StoredRealLocation? = lastRealCoordinate.flatMap { stored in
-            guard Date().timeIntervalSince(stored.timestamp) < 12 * 3600 else { return nil }
+            guard Date().timeIntervalSince(stored.timestamp) < 72 * 3600 else { return nil }
             return stored
         }
 
@@ -421,16 +431,17 @@ final class PinLockStore {
             rc = pinlock_reset_location_with_anchor(0, 0, 0)
         }
 
-        keepAlive.setKeepAliveActive(false)
         selectionHaptic += 1
         if rc == 0 {
+            let subtitle = validAnchor != nil ? "Returning to your real area (~2s)" : "Clearing simulated location"
             showToast(
                 force ? "Forcing Real GPS Reset…" : "Resetting to Real GPS…",
-                subtitle: "Clearing simulated location",
+                subtitle: subtitle,
                 icon: "location.slash.fill",
                 style: .info
             )
         } else {
+            keepAlive.setKeepAliveActive(false)
             errorHaptic += 1
             showToast(
                 "Could Not Start Reset",
@@ -577,10 +588,42 @@ final class PinLockStore {
         showToast("Removed Saved Place", icon: "trash", style: .info)
     }
 
+    private func recordRealLocationIfValid(_ location: CLLocation) {
+        guard status.state == "idle",
+              location.sourceInformation?.isSimulatedBySoftware != true,
+              location.timestamp.timeIntervalSinceNow > -15,
+              location.horizontalAccuracy > 0
+        else { return }
+
+        let acceptableAccuracy = location.horizontalAccuracy <= 500
+            || (lastRealCoordinate == nil && location.horizontalAccuracy <= 3000)
+        guard acceptableAccuracy else { return }
+
+        if Date().timeIntervalSince(lastResetAt) < 15, let locked = lastLockedCoordinate {
+            let lockedCL = CLLocation(latitude: locked.latitude, longitude: locked.longitude)
+            if location.distance(from: lockedCL) < 50,
+               let existing = lastRealCoordinate,
+               CLLocation(latitude: existing.latitude, longitude: existing.longitude).distance(from: lockedCL) > 100
+            {
+                return
+            }
+        }
+
+        let stored = StoredRealLocation(
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude,
+            timestamp: Date()
+        )
+        lastRealCoordinate = stored
+        if let data = try? JSONEncoder().encode(stored) {
+            UserDefaults.standard.set(data, forKey: lastRealLocationKey)
+        }
+    }
+
     private func wireCallbacks() {
         keepAlive.onCoordinateUpdate = { [weak self] coord in
             guard let self else { return }
-            if self.status.state == "resetting" || Date() < self.ignoreRealLocationUntil {
+            if self.status.state == "resetting" {
                 return
             }
             if let prev = self.liveCoordinate,
@@ -593,21 +636,7 @@ final class PinLockStore {
             self.liveCoordinateVersion += 1
         }
         keepAlive.onLocationSample = { [weak self] location in
-            guard let self else { return }
-            guard self.status.state == "idle",
-                  Date() >= self.ignoreRealLocationUntil,
-                  location.horizontalAccuracy > 0,
-                  location.horizontalAccuracy <= 500
-            else { return }
-            let stored = StoredRealLocation(
-                latitude: location.coordinate.latitude,
-                longitude: location.coordinate.longitude,
-                timestamp: Date()
-            )
-            self.lastRealCoordinate = stored
-            if let data = try? JSONEncoder().encode(stored) {
-                UserDefaults.standard.set(data, forKey: self.lastRealLocationKey)
-            }
+            self?.recordRealLocationIfValid(location)
         }
         keepAlive.onAuthorizationChange = { [weak self] auth in
             self?.locationAuthStatus = auth

@@ -609,7 +609,7 @@ pub fn should_prime_anchor(
     match locked {
         None => Some((a_lat, a_lng)),
         Some((l_lat, l_lng)) => {
-            if haversine_km(l_lat, l_lng, a_lat, a_lng) > 20.0 {
+            if haversine_km(l_lat, l_lng, a_lat, a_lng) > 0.05 {
                 Some((a_lat, a_lng))
             } else {
                 None
@@ -636,7 +636,7 @@ async fn perform_one_shot_reset(
 ) {
     update_status(&shared, "resetting", "Clearing simulated location...", None, None);
     let res = timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(15),
         one_shot_clear(
             data_dir,
             cfg,
@@ -664,7 +664,7 @@ async fn perform_one_shot_reset(
             );
         }
         Err(_) => {
-            log_info("One-shot clear timed out after 10s");
+            log_info("One-shot clear timed out after 15s");
             update_status(
                 &shared,
                 "idle",
@@ -1482,9 +1482,13 @@ async fn clear_location_cleanly<R: ReadWrite>(
     anchor: Option<(f64, f64)>,
 ) -> Result<(), String> {
     if let Some((a_lat, a_lng)) = should_prime_anchor(cur_target, anchor) {
-        log_info("Priming nearby real-area coordinates before clearing long-distance pin...");
-        let _ = timeout(Duration::from_secs(4), loc_sim.set(a_lat, a_lng)).await;
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        log_info("Priming real-area coordinates before clearing simulation...");
+        for settle_ms in [750u64, 750, 500] {
+            let _ = timeout(Duration::from_secs(4), loc_sim.set(a_lat, a_lng)).await;
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        }
+    } else {
+        log_info("Clearing simulated location (no real-area anchor available)...");
     }
 
     timeout(Duration::from_secs(5), loc_sim.clear())
@@ -1493,9 +1497,9 @@ async fn clear_location_cleanly<R: ReadWrite>(
         .map_err(|e| format!("Failed clearing simulated location: {e:?}"))?;
 
     // Allow CoreLocation/dtservicehub to flush, then send an idempotent second clear before closing.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let _ = timeout(Duration::from_secs(3), loc_sim.clear()).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
 }
 
@@ -1583,14 +1587,16 @@ mod tests {
     }
 
     #[test]
-    fn should_prime_anchor_triggers_for_far_teleports_only() {
+    fn should_prime_anchor_triggers_when_moved_from_real_area() {
         let tokyo = (35.6762, 139.6503);
-        let nearby = (35.69, 139.67);
+        let one_km_away = (35.6852, 139.6503);
+        let twenty_m_away = (35.67625, 139.6503);
         let sf = (37.7749, -122.4194);
 
         assert_eq!(should_prime_anchor(Some(tokyo), Some(sf)), Some(sf));
+        assert_eq!(should_prime_anchor(Some(one_km_away), Some(tokyo)), Some(tokyo));
+        assert_eq!(should_prime_anchor(Some(twenty_m_away), Some(tokyo)), None);
         assert_eq!(should_prime_anchor(None, Some(sf)), Some(sf));
-        assert_eq!(should_prime_anchor(Some(tokyo), Some(nearby)), None);
         assert_eq!(should_prime_anchor(Some(tokyo), None), None);
         assert_eq!(should_prime_anchor(None, None), None);
     }
