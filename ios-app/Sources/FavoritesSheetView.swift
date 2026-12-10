@@ -15,7 +15,7 @@ struct FavoritesSheetView: View {
                     ContentUnavailableView {
                         Label("No Saved Places", systemImage: "star.slash")
                     } description: {
-                        Text("Drop a pin on the map and tap Save so you can jump back or lock offline anytime—even underground in the subway.")
+                        Text("Drop a pin on the map and tap Save so you can jump back or lock offline anytime—even without cell service.")
                     }
                 } else {
                     List {

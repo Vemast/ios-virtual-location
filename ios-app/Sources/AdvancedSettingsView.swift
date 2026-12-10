@@ -107,7 +107,7 @@ struct AdvancedSettingsView: View {
         Section {
             Picker("Loopback VPN Mode", selection: $useInternalWG) {
                 Text("Built-in WireGuard (App Store)").tag(true)
-                Text("External VPN (LocalDevVPN)").tag(false)
+                Text("External Loopback VPN").tag(false)
             }
             .onChange(of: useInternalWG) { _, newValue in
                 store.setTunnelConfig(deviceIP: deviceIPInput, useInternalWG: newValue)

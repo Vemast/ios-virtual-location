@@ -155,7 +155,7 @@ pub fn init_engine(data_dir: &Path) -> Result<(), String> {
             "not_downloaded".to_string()
         },
         ddi_message: if ddi_ready {
-            "Ready for offline & subway use".to_string()
+            "Ready for offline use".to_string()
         } else {
             "Not downloaded yet (~70 MB)".to_string()
         },
@@ -380,7 +380,7 @@ impl PinLockEngine {
         let shared = self.shared.clone();
 
         if has_cached_ddi(&dir) {
-            set_ddi_status(&shared, "ready", "Ready for offline & subway use");
+            set_ddi_status(&shared, "ready", "Ready for offline use");
             return Ok(());
         }
 
@@ -394,7 +394,7 @@ impl PinLockEngine {
         self.rt.spawn(async move {
             match download_ddi_if_needed(dir).await {
                 Ok(()) => {
-                    set_ddi_status(&shared, "ready", "Ready for offline & subway use");
+                    set_ddi_status(&shared, "ready", "Ready for offline use");
                 }
                 Err(e) => {
                     log_info(format!("DDI download error: {e}"));
@@ -430,7 +430,7 @@ impl PinLockEngine {
 
         let has_ddi = self.has_cached_ddi();
         let (ddi_status, ddi_message) = if has_ddi && snap.ddi_status != "ready" {
-            ("ready".to_string(), "Ready for offline & subway use".to_string())
+            ("ready".to_string(), "Ready for offline use".to_string())
         } else {
             (snap.ddi_status, snap.ddi_message)
         };
@@ -819,7 +819,7 @@ async fn open_remote_pairing_rsd(
     timeout(Duration::from_secs(8), rp_client.validate_pairing(&mut rp_file))
         .await
         .map_err(|_| "Timed out validating Remote Pairing".to_string())?
-        .map_err(|e| format!("Remote Pairing validate failed (re-pair via pinlock-cli): {e:?}"))?;
+        .map_err(|e| format!("Remote Pairing validate failed (re-pair via PinLock-Setup): {e:?}"))?;
 
     let tunnel_port = timeout(Duration::from_secs(8), rp_client.create_tcp_listener())
         .await
@@ -956,7 +956,7 @@ async fn connect_location_client(
             )
             .await?;
             if has_cached_ddi(&data_dir) {
-                set_ddi_status(&shared, "ready", "Ready for offline & subway use");
+                set_ddi_status(&shared, "ready", "Ready for offline use");
             }
 
             drop(guard);
@@ -1338,8 +1338,8 @@ mod tests {
         let status = EngineStatus {
             state: "reconnecting".to_string(),
             message: "Reconnecting tunnel (attempt 2)...".to_string(),
-            locked_lat: Some(40.876829),
-            locked_lng: Some(-73.890622),
+            locked_lat: Some(51.507351),
+            locked_lng: Some(-0.127758),
             wg_running: true,
             wg_port: 51820,
             has_pairing_file: true,
@@ -1349,13 +1349,13 @@ mod tests {
             use_internal_wg: true,
             rp_port: 49152,
             ddi_status: "ready".to_string(),
-            ddi_message: "Ready for offline & subway use".to_string(),
+            ddi_message: "Ready for offline use".to_string(),
             reconnect_attempt: 2,
         };
         let encoded = serde_json::to_string(&status).expect("serialize EngineStatus");
         let parsed: serde_json::Value = serde_json::from_str(&encoded).expect("parse JSON");
         assert_eq!(parsed["ddi_status"], "ready");
-        assert_eq!(parsed["ddi_message"], "Ready for offline & subway use");
+        assert_eq!(parsed["ddi_message"], "Ready for offline use");
         assert_eq!(parsed["reconnect_attempt"], 2);
     }
 }

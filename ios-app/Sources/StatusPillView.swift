@@ -32,7 +32,7 @@ struct StatusPillView: View {
                             .lineLimit(1)
 
                         if store.isLocked && !store.isOnline {
-                            Text("SUBWAY")
+                            Text("OFFLINE")
                                 .font(.caption.bold())
                                 .foregroundStyle(.green)
                                 .padding(.horizontal, 6)

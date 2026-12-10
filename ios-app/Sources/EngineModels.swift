@@ -1,4 +1,40 @@
 import Foundation
+import MapKit
+import SwiftUI
+
+enum MapStyleChoice: Int, CaseIterable, Sendable {
+    case standard
+    case hybrid
+    case imagery
+
+    var next: MapStyleChoice {
+        MapStyleChoice(rawValue: (rawValue + 1) % Self.allCases.count) ?? .standard
+    }
+
+    var title: String {
+        switch self {
+        case .standard: return "Standard Map"
+        case .hybrid: return "Hybrid Map"
+        case .imagery: return "Satellite Map"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .standard: return "map.fill"
+        case .hybrid: return "square.stack.3d.up.fill"
+        case .imagery: return "globe.americas.fill"
+        }
+    }
+
+    var mapStyle: MapStyle {
+        switch self {
+        case .standard: return .standard(elevation: .realistic)
+        case .hybrid: return .hybrid(elevation: .realistic)
+        case .imagery: return .imagery(elevation: .realistic)
+        }
+    }
+}
 
 struct EngineStatusPayload: Codable, Equatable, Sendable {
     var state: String
@@ -69,7 +105,7 @@ struct EngineStatusPayload: Codable, Equatable, Sendable {
         ddi_status = try container.decodeIfPresent(String.self, forKey: .ddi_status)
             ?? (cached ? "ready" : "not_downloaded")
         ddi_message = try container.decodeIfPresent(String.self, forKey: .ddi_message)
-            ?? (cached ? "Ready for offline & subway use" : "Not downloaded yet")
+            ?? (cached ? "Ready for offline use" : "Not downloaded yet")
         reconnect_attempt = try container.decodeIfPresent(UInt32.self, forKey: .reconnect_attempt) ?? 0
     }
 

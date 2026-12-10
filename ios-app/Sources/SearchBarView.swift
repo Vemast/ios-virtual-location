@@ -5,11 +5,13 @@ struct SearchBarView: View {
     @Environment(PinLockStore.self) private var store
 
     @Binding var query: String
+    @Binding var suggestions: [MKLocalSearchCompletion]
     @Binding var results: [MKMapItem]
     @Binding var isSearching: Bool
     @Binding var hasSearchedWithNoResults: Bool
 
     let onSubmitSearch: () -> Void
+    let onSelectSuggestion: (MKLocalSearchCompletion) -> Void
     let onSelectResult: (MKMapItem) -> Void
     let onClearSearch: () -> Void
     let onOpenOfflineHelpers: (ActiveSheet) -> Void
@@ -43,14 +45,62 @@ struct SearchBarView: View {
             .pinLockGlassSurface(cornerRadius: PinLockDesign.Radius.control)
 
             if !results.isEmpty {
-                searchDropdown
+                searchResultsDropdown
+            } else if !suggestions.isEmpty {
+                autocompleteDropdown
             } else if hasSearchedWithNoResults {
                 emptyOrOfflineNotice
             }
         }
     }
 
-    private var searchDropdown: some View {
+    private var autocompleteDropdown: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(suggestions.enumerated()), id: \.offset) { idx, item in
+                    Button {
+                        onSelectSuggestion(item)
+                    } label: {
+                        HStack(spacing: PinLockDesign.Spacing.small) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if !item.subtitle.isEmpty {
+                                    Text(item.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, minHeight: PinLockDesign.Layout.minTouchTarget, alignment: .leading)
+                        .padding(.horizontal, PinLockDesign.Spacing.small)
+                        .padding(.vertical, PinLockDesign.Spacing.xSmall)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < suggestions.count - 1 {
+                        Divider()
+                    }
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .frame(maxHeight: 240)
+        .pinLockGlassSurface(cornerRadius: PinLockDesign.Radius.control)
+    }
+
+    private var searchResultsDropdown: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(results.enumerated()), id: \.offset) { idx, item in
@@ -90,7 +140,8 @@ struct SearchBarView: View {
                 }
             }
         }
-        .frame(maxHeight: 220)
+        .scrollDismissesKeyboard(.interactively)
+        .frame(maxHeight: 240)
         .pinLockGlassSurface(cornerRadius: PinLockDesign.Radius.control)
     }
 
@@ -106,7 +157,7 @@ struct SearchBarView: View {
             Text(
                 store.isOnline
                     ? "Try a street address, neighborhood, or tap the map directly."
-                    : "Your locked pin still works in the subway! Pick a Saved Place, enter coordinates, or tap the map."
+                    : "Your locked pin still works offline! Pick a Saved Place, enter coordinates, or tap the map."
             )
             .font(.footnote)
             .foregroundStyle(.secondary)

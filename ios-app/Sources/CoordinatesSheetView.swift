@@ -14,12 +14,17 @@ struct CoordinatesSheetView: View {
     let onMoveAndLock: (CLLocationCoordinate2D) -> Void
 
     init(
-        initialCoordinate: CLLocationCoordinate2D,
+        initialCoordinate: CLLocationCoordinate2D?,
         onMovePin: @escaping (CLLocationCoordinate2D) -> Void,
         onMoveAndLock: @escaping (CLLocationCoordinate2D) -> Void
     ) {
-        _latText = State(initialValue: String(format: "%.6f", initialCoordinate.latitude))
-        _lngText = State(initialValue: String(format: "%.6f", initialCoordinate.longitude))
+        if let initialCoordinate {
+            _latText = State(initialValue: String(format: "%.6f", initialCoordinate.latitude))
+            _lngText = State(initialValue: String(format: "%.6f", initialCoordinate.longitude))
+        } else {
+            _latText = State(initialValue: "")
+            _lngText = State(initialValue: "")
+        }
         self.onMovePin = onMovePin
         self.onMoveAndLock = onMoveAndLock
     }
@@ -62,18 +67,18 @@ struct CoordinatesSheetView: View {
                 } header: {
                     Text("Quick Paste")
                 } footer: {
-                    Text("Accepts pairs like 40.876829, -73.890622 copied from Google or Apple Maps.")
+                    Text("Accepts pairs like 37.774900, -122.419400 copied from Apple Maps or Google Maps.")
                 }
 
                 Section {
                     LabeledContent("Latitude") {
-                        TextField("40.712800", text: $latText)
+                        TextField("37.774900", text: $latText)
                             .keyboardType(.numbersAndPunctuation)
                             .multilineTextAlignment(.trailing)
                             .font(.body.monospacedDigit())
                     }
                     LabeledContent("Longitude") {
-                        TextField("-74.006000", text: $lngText)
+                        TextField("-122.419400", text: $lngText)
                             .keyboardType(.numbersAndPunctuation)
                             .multilineTextAlignment(.trailing)
                             .font(.body.monospacedDigit())

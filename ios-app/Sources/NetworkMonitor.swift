@@ -9,7 +9,7 @@ final class NetworkMonitor {
     var onPathChanged: ((_ isOnline: Bool, _ label: String, _ isInitial: Bool) -> Void)?
 
     private let monitor = NWPathMonitor()
-    private let queue = DispatchQueue(label: "com.vemast.pinlock.network")
+    private let queue = DispatchQueue(label: "org.pinlock.app.network")
     private var hasReceivedInitial = false
 
     func start() {

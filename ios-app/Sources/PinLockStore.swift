@@ -11,6 +11,7 @@ final class PinLockStore {
     var logs: [String] = []
     var favorites: [SavedLocation] = []
     var liveCoordinate: CLLocationCoordinate2D?
+    var liveCoordinateVersion = 0
     var locationAuthStatus: CLAuthorizationStatus = .notDetermined
 
     var isOnline = true
@@ -104,7 +105,7 @@ final class PinLockStore {
         switch status.state {
         case "locked":
             if !isOnline {
-                return "Pinned · Working offline in subway"
+                return "Pinned · Working offline"
             }
             if let live = liveCoordinate {
                 return String(format: "Active · %.4f, %.4f", live.latitude, live.longitude)
@@ -227,7 +228,7 @@ final class PinLockStore {
 
             if prevDdi == "downloading" && decoded.ddi_status == "ready" {
                 successHaptic += 1
-                showToast("Offline Mode Ready", subtitle: "Subway & offline locks enabled", icon: "checkmark.circle.fill", style: .success)
+                showToast("Offline Mode Ready", subtitle: "Works offline in low-signal areas", icon: "checkmark.circle.fill", style: .success)
             } else if prevDdi == "downloading" && decoded.ddi_status == "error" {
                 errorHaptic += 1
                 showToast("Offline Download Failed", subtitle: "Check Wi-Fi/cellular and try again", icon: "xmark.circle.fill", style: .error)
@@ -498,7 +499,9 @@ final class PinLockStore {
 
     private func wireCallbacks() {
         keepAlive.onCoordinateUpdate = { [weak self] coord in
-            self?.liveCoordinate = coord
+            guard let self else { return }
+            self.liveCoordinate = coord
+            self.liveCoordinateVersion += 1
         }
         keepAlive.onAuthorizationChange = { [weak self] auth in
             self?.locationAuthStatus = auth

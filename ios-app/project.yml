@@ -1,6 +1,6 @@
 name: PinLock
 options:
-  bundleIdPrefix: com.vemast
+  bundleIdPrefix: org.pinlock
   deploymentTarget:
     iOS: "17.0"
 settings:
@@ -16,7 +16,7 @@ targets:
       - path: Sources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.vemast.pinlock
+        PRODUCT_BUNDLE_IDENTIFIER: org.pinlock.app
         PRODUCT_NAME: PinLock
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Info.plist

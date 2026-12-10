@@ -4,8 +4,11 @@ import SwiftUI
 struct BottomActionCard: View {
     @Environment(PinLockStore.self) private var store
 
-    let selectedCoord: CLLocationCoordinate2D
+    let selectedCoord: CLLocationCoordinate2D?
     let onRequestSaveFavorite: () -> Void
+    let onSelectCurrentLocation: () -> Void
+    let onOpenFavorites: () -> Void
+    let onOpenCoordinates: () -> Void
     let onOpenSetup: () -> Void
     let onOpenSettings: () -> Void
 
@@ -13,11 +16,13 @@ struct BottomActionCard: View {
     @State private var copyFeedbackTask: Task<Void, Never>?
 
     private var alreadySaved: Bool {
-        store.isCoordinateSaved(selectedCoord)
+        guard let selectedCoord else { return false }
+        return store.isCoordinateSaved(selectedCoord)
     }
 
     private var matchesLocked: Bool {
-        store.isCoordinateAlreadyLocked(selectedCoord)
+        guard let selectedCoord else { return false }
+        return store.isCoordinateAlreadyLocked(selectedCoord)
     }
 
     private var primaryButtonTitle: String {
@@ -52,7 +57,11 @@ struct BottomActionCard: View {
 
     var body: some View {
         VStack(spacing: PinLockDesign.Spacing.small) {
-            pinHeaderRow
+            if let coord = selectedCoord {
+                pinHeaderRow(for: coord)
+            } else {
+                emptySelectionHeader
+            }
 
             if !store.isReadyToLock {
                 setupCallout
@@ -62,13 +71,64 @@ struct BottomActionCard: View {
                 reconnectingCallout
             }
 
-            actionButtonsRow
+            if let coord = selectedCoord {
+                actionButtonsRow(for: coord)
+            } else {
+                emptySelectionActions
+            }
         }
         .padding(PinLockDesign.Spacing.medium)
         .pinLockGlassSurface(cornerRadius: PinLockDesign.Radius.card)
     }
 
-    private var pinHeaderRow: some View {
+    private var emptySelectionHeader: some View {
+        HStack(spacing: PinLockDesign.Spacing.small) {
+            Image(systemName: "hand.tap.fill")
+                .font(.title3)
+                .foregroundStyle(.blue)
+                .frame(width: 36, height: 36)
+                .background(.blue.opacity(0.12), in: Circle())
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Tap the Map to Drop a Pin")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text("Or search above, paste coordinates, or pick a saved place.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+
+    private var emptySelectionActions: some View {
+        HStack(spacing: PinLockDesign.Spacing.xSmall) {
+            if store.liveCoordinate != nil {
+                Button("Here", systemImage: "location.fill", action: onSelectCurrentLocation)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(minHeight: PinLockDesign.Layout.minTouchTarget)
+            }
+
+            Button("Saved", systemImage: "star.fill", action: onOpenFavorites)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .frame(minHeight: PinLockDesign.Layout.minTouchTarget)
+
+            Button("Coords", systemImage: "number", action: onOpenCoordinates)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .frame(minHeight: PinLockDesign.Layout.minTouchTarget)
+
+            if store.isLockActive {
+                Spacer()
+                resetActionButton
+            }
+        }
+    }
+
+    private func pinHeaderRow(for coord: CLLocationCoordinate2D) -> some View {
         HStack(alignment: .center, spacing: PinLockDesign.Spacing.xSmall) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: PinLockDesign.Spacing.xxSmall) {
@@ -85,7 +145,7 @@ struct BottomActionCard: View {
                     }
                 }
 
-                Text(String(format: "%.6f, %.6f", selectedCoord.latitude, selectedCoord.longitude))
+                Text(String(format: "%.6f, %.6f", coord.latitude, coord.longitude))
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -103,7 +163,7 @@ struct BottomActionCard: View {
 
             Button(copiedRecently ? "Copied" : "Copy Coordinates", systemImage: copiedRecently ? "checkmark" : "doc.on.doc") {
                 copyFeedbackTask?.cancel()
-                store.copyCoordinates(selectedCoord)
+                store.copyCoordinates(coord)
                 copiedRecently = true
                 copyFeedbackTask = Task {
                     try? await Task.sleep(for: .seconds(1.8))
@@ -175,7 +235,7 @@ struct BottomActionCard: View {
         .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: PinLockDesign.Radius.control))
     }
 
-    private var actionButtonsRow: some View {
+    private func actionButtonsRow(for coord: CLLocationCoordinate2D) -> some View {
         HStack(spacing: PinLockDesign.Spacing.small) {
             if !store.isReadyToLock {
                 primaryActionButton(
@@ -193,7 +253,7 @@ struct BottomActionCard: View {
                     tint: matchesLocked ? .green : .blue,
                     isDisabled: store.isBusy,
                     showsSpinner: store.isBusy,
-                    action: { store.lockLocation(selectedCoord) }
+                    action: { store.lockLocation(coord) }
                 )
             }
 

@@ -58,7 +58,7 @@ struct OnboardingView: View {
                 .font(.title2.bold())
                 .foregroundStyle(.primary)
 
-            Text("Set up these 3 items once and your iPhone can stay pinned anywhere—even offline on the subway—until you tap Reset.")
+            Text("Set up these 3 items once and your iPhone can stay pinned anywhere—even offline or underground—until you tap Reset.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }

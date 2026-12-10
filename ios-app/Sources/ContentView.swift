@@ -1,3 +1,4 @@
+import CoreLocation
 import MapKit
 import SwiftUI
 import UIKit
@@ -6,18 +7,21 @@ struct ContentView: View {
     @Environment(PinLockStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var cameraPosition: MapCameraPosition = .region(
-        MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: 40.7128, longitude: -74.0060),
-            span: MKCoordinateSpan(latitudeDelta: 0.08, longitudeDelta: 0.08)
-        )
-    )
-    @State private var selectedCoord = CLLocationCoordinate2D(latitude: 40.7128, longitude: -74.0060)
+    @State private var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var selectedCoord: CLLocationCoordinate2D?
+    @State private var visibleRegion: MKCoordinateRegion?
+    @State private var hasCenteredInitially = false
+    @State private var mapStyleChoice: MapStyleChoice = .standard
 
     @State private var searchQuery = ""
+    @State private var searchCompleter = MapSearchCompleter()
     @State private var searchResults: [MKMapItem] = []
     @State private var isSearching = false
     @State private var hasSearchedWithNoResults = false
+
+    @State private var pendingTapTask: Task<Void, Never>?
+    @State private var lastTapTimestamp: Date = .distantPast
+    @State private var suppressTapUntil: Date = .distantPast
 
     @State private var activeSheet: ActiveSheet?
     @State private var showSaveFavoriteAlert = false
@@ -32,7 +36,12 @@ struct ContentView: View {
     }
 
     private var showSeparateSelectedPin: Bool {
-        !store.isCoordinateAlreadyLocked(selectedCoord)
+        guard let selectedCoord else { return false }
+        return !store.isCoordinateAlreadyLocked(selectedCoord)
+    }
+
+    private var isSearchDropdownOpen: Bool {
+        !searchResults.isEmpty || !searchCompleter.suggestions.isEmpty || hasSearchedWithNoResults
     }
 
     var body: some View {
@@ -55,10 +64,12 @@ struct ContentView: View {
 
                 SearchBarView(
                     query: $searchQuery,
+                    suggestions: $searchCompleter.suggestions,
                     results: $searchResults,
                     isSearching: $isSearching,
                     hasSearchedWithNoResults: $hasSearchedWithNoResults,
                     onSubmitSearch: runSearch,
+                    onSelectSuggestion: selectSuggestion,
                     onSelectResult: selectSearchResult,
                     onClearSearch: clearSearch,
                     onOpenOfflineHelpers: { sheet in
@@ -69,12 +80,28 @@ struct ContentView: View {
 
                 Spacer()
 
+                HStack {
+                    Spacer()
+                    floatingMapControls
+                }
+
                 BottomActionCard(
                     selectedCoord: selectedCoord,
                     onRequestSaveFavorite: {
                         store.selectionHaptic += 1
                         newFavoriteName = store.selectedPlaceName ?? ""
                         showSaveFavoriteAlert = true
+                    },
+                    onSelectCurrentLocation: {
+                        recenterAndSelectCurrent()
+                    },
+                    onOpenFavorites: {
+                        store.selectionHaptic += 1
+                        activeSheet = .favorites
+                    },
+                    onOpenCoordinates: {
+                        store.selectionHaptic += 1
+                        activeSheet = .coordinates
                     },
                     onOpenSetup: {
                         store.selectionHaptic += 1
@@ -120,21 +147,39 @@ struct ContentView: View {
             }
         }
         .alert("Save Place", isPresented: $showSaveFavoriteAlert) {
-            TextField("Name (e.g. Home, Downtown)", text: $newFavoriteName)
+            TextField("Name (e.g. Home, Office, Cafe)", text: $newFavoriteName)
             Button("Save") {
-                store.addFavorite(name: newFavoriteName, coordinate: selectedCoord)
+                if let coord = selectedCoord {
+                    store.addFavorite(name: newFavoriteName, coordinate: coord)
+                }
                 newFavoriteName = ""
             }
             Button("Cancel", role: .cancel) {
                 newFavoriteName = ""
             }
         } message: {
-            Text("Saved places let you lock with one tap—even offline in the subway.")
+            Text("Saved places let you lock with one tap—even without cell service.")
         }
         .onAppear {
+            centerInitiallyIfNeeded()
             if !store.isReadyToLock && !store.hasSeenOnboarding {
                 activeSheet = .onboarding
             }
+        }
+        .onChange(of: store.liveCoordinateVersion) { _, _ in
+            centerInitiallyIfNeeded()
+        }
+        .task(id: searchQuery) {
+            let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, store.isOnline else {
+                searchCompleter.clear()
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            hasSearchedWithNoResults = false
+            searchResults = []
+            searchCompleter.update(query: trimmed, region: visibleRegion)
         }
         .sensoryFeedback(.success, trigger: store.successHaptic)
         .sensoryFeedback(.warning, trigger: store.warningHaptic)
@@ -153,7 +198,7 @@ struct ContentView: View {
                     }
                 }
 
-                if showSeparateSelectedPin {
+                if showSeparateSelectedPin, let selectedCoord {
                     Annotation("Target Pin", coordinate: selectedCoord, anchor: .bottom) {
                         MapPinView(
                             variant: .selected(isBusy: store.isBusy),
@@ -162,17 +207,71 @@ struct ContentView: View {
                     }
                 }
             }
-            .mapStyle(.standard(elevation: .realistic))
+            .mapStyle(mapStyleChoice.mapStyle)
             .mapControls {
                 MapCompass()
                 MapScaleView()
             }
+            .onMapCameraChange(frequency: .continuous) { context in
+                visibleRegion = context.region
+                // Any pan, pinch zoom, or double-tap zoom cancels pending single-tap placement.
+                pendingTapTask?.cancel()
+                pendingTapTask = nil
+                suppressTapUntil = Date().addingTimeInterval(0.38)
+            }
             .onTapGesture { screenPoint in
-                guard let coord = proxy.convert(screenPoint, from: .local) else { return }
-                handleMapTap(coord)
+                handleRawMapTap(screenPoint: screenPoint, proxy: proxy)
             }
         }
         .ignoresSafeArea()
+    }
+
+    @ViewBuilder
+    private var floatingMapControls: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+                mapControlButtonsColumn
+            }
+        } else {
+            mapControlButtonsColumn
+        }
+    }
+
+    private var mapControlButtonsColumn: some View {
+        VStack(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+            Button(mapStyleChoice.title, systemImage: mapStyleChoice.iconName) {
+                mapStyleChoice = mapStyleChoice.next
+                store.selectionHaptic += 1
+                store.showToast(mapStyleChoice.title, icon: mapStyleChoice.iconName, style: .info)
+            }
+            .labelStyle(.iconOnly)
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .pinLockGlassCircleButton()
+            .accessibilityHint("Switch between Standard, Hybrid, and Satellite map")
+
+            if let locked = lockedCoordinate {
+                Button("Jump to locked pin", systemImage: "lock.fill") {
+                    store.selectionHaptic += 1
+                    movePinAndCamera(to: locked)
+                    store.showToast("Centered on Locked Pin", icon: "lock.fill", style: .success)
+                }
+                .labelStyle(.iconOnly)
+                .font(.headline)
+                .foregroundStyle(.green)
+                .pinLockGlassCircleButton()
+                .accessibilityHint("Center map on your active locked location")
+            }
+
+            Button("Recenter on my location", systemImage: "location.fill") {
+                recenterOnUser()
+            }
+            .labelStyle(.iconOnly)
+            .font(.headline)
+            .foregroundStyle(.blue)
+            .pinLockGlassCircleButton()
+            .accessibilityHint("Center map on your current GPS location")
+        }
     }
 
     private var topBar: some View {
@@ -257,9 +356,94 @@ struct ContentView: View {
         }
     }
 
-    private func handleMapTap(_ coord: CLLocationCoordinate2D) {
+    private func centerInitiallyIfNeeded() {
+        guard !hasCenteredInitially else { return }
+        if let locked = lockedCoordinate {
+            hasCenteredInitially = true
+            selectedCoord = locked
+            cameraPosition = .region(
+                MKCoordinateRegion(
+                    center: locked,
+                    span: MKCoordinateSpan(latitudeDelta: 0.03, longitudeDelta: 0.03)
+                )
+            )
+            store.resolvePlaceName(for: locked)
+        } else if let live = store.liveCoordinate {
+            hasCenteredInitially = true
+            cameraPosition = .region(
+                MKCoordinateRegion(
+                    center: live,
+                    span: MKCoordinateSpan(latitudeDelta: 0.025, longitudeDelta: 0.025)
+                )
+            )
+        }
+    }
+
+    private func recenterOnUser() {
+        store.selectionHaptic += 1
+        hasCenteredInitially = true
+        if store.locationAuthStatus == .denied || store.locationAuthStatus == .restricted {
+            store.warningHaptic += 1
+            store.showToast("Location Permission Needed", subtitle: "Allow Location access in Settings to recenter", icon: "location.slash", style: .warning)
+            return
+        }
+        store.keepAlive.requestLocationPermission()
+        if let live = store.liveCoordinate {
+            let region = MKCoordinateRegion(
+                center: live,
+                span: MKCoordinateSpan(latitudeDelta: 0.025, longitudeDelta: 0.025)
+            )
+            animateCamera(to: .region(region))
+            store.showToast("Centered on Location", icon: "location.fill", style: .info)
+        } else {
+            animateCamera(to: .userLocation(fallback: .automatic))
+            store.showToast("Centering…", icon: "location.fill", style: .info)
+        }
+    }
+
+    private func recenterAndSelectCurrent() {
+        guard let live = store.liveCoordinate else {
+            recenterOnUser()
+            return
+        }
+        store.selectionHaptic += 1
+        movePinAndCamera(to: live)
+    }
+
+    private func handleRawMapTap(screenPoint: CGPoint, proxy: MapProxy) {
+        if isSearchDropdownOpen {
+            searchResults = []
+            searchCompleter.suggestions = []
+            hasSearchedWithNoResults = false
+            dismissKeyboard()
+            return
+        }
+
+        let now = Date()
+        if now < suppressTapUntil || now.timeIntervalSince(lastTapTimestamp) < 0.40 {
+            // Double-tap / double-tap-drag zoom gesture in progress — do not move pin.
+            pendingTapTask?.cancel()
+            pendingTapTask = nil
+            lastTapTimestamp = now
+            suppressTapUntil = now.addingTimeInterval(0.45)
+            return
+        }
+
+        guard let coord = proxy.convert(screenPoint, from: .local) else { return }
+        lastTapTimestamp = now
+        pendingTapTask?.cancel()
+        pendingTapTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, Date() >= suppressTapUntil else { return }
+            commitMapTap(coord)
+        }
+    }
+
+    private func commitMapTap(_ coord: CLLocationCoordinate2D) {
+        hasCenteredInitially = true
         selectedCoord = coord
         searchResults = []
+        searchCompleter.suggestions = []
         hasSearchedWithNoResults = false
         store.selectionHaptic += 1
         store.resolvePlaceName(for: coord)
@@ -272,6 +456,7 @@ struct ContentView: View {
 
         if !store.isOnline {
             searchResults = []
+            searchCompleter.suggestions = []
             hasSearchedWithNoResults = true
             store.warningHaptic += 1
             return
@@ -279,8 +464,12 @@ struct ContentView: View {
 
         isSearching = true
         hasSearchedWithNoResults = false
+        searchCompleter.suggestions = []
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
+        if let visibleRegion {
+            request.region = visibleRegion
+        }
         MKLocalSearch(request: request).start { response, _ in
             Task { @MainActor in
                 isSearching = false
@@ -291,11 +480,29 @@ struct ContentView: View {
         }
     }
 
+    private func selectSuggestion(_ completion: MKLocalSearchCompletion) {
+        isSearching = true
+        hasSearchedWithNoResults = false
+        searchCompleter.suggestions = []
+        dismissKeyboard()
+        Task { @MainActor in
+            let resolved = await searchCompleter.resolve(completion)
+            isSearching = false
+            if let item = resolved {
+                selectSearchResult(item)
+            } else {
+                store.errorHaptic += 1
+                store.showToast("Could Not Load Place", subtitle: "Check connection and try again", icon: "exclamationmark.triangle.fill", style: .error)
+            }
+        }
+    }
+
     private func selectSearchResult(_ item: MKMapItem) {
         let coord = item.placemark.coordinate
         let name = item.name ?? "Selected Place"
         movePinAndCamera(to: coord, placeName: name)
         searchResults = []
+        searchCompleter.suggestions = []
         hasSearchedWithNoResults = false
         store.selectionHaptic += 1
         store.showToast("Selected \(name)", subtitle: "Tap Lock Location Here to pin GPS", icon: "mappin.and.ellipse", style: .info)
@@ -305,23 +512,29 @@ struct ContentView: View {
     private func clearSearch() {
         searchQuery = ""
         searchResults = []
+        searchCompleter.clear()
         hasSearchedWithNoResults = false
         store.selectionHaptic += 1
         dismissKeyboard()
     }
 
     private func movePinAndCamera(to coord: CLLocationCoordinate2D, placeName: String? = nil) {
+        hasCenteredInitially = true
         selectedCoord = coord
         store.resolvePlaceName(for: coord, knownName: placeName)
         let region = MKCoordinateRegion(
             center: coord,
-            span: MKCoordinateSpan(latitudeDelta: 0.035, longitudeDelta: 0.035)
+            span: MKCoordinateSpan(latitudeDelta: 0.03, longitudeDelta: 0.03)
         )
+        animateCamera(to: .region(region))
+    }
+
+    private func animateCamera(to position: MapCameraPosition) {
         if reduceMotion {
-            cameraPosition = .region(region)
+            cameraPosition = position
         } else {
             withAnimation(PinLockDesign.smoothAnimation) {
-                cameraPosition = .region(region)
+                cameraPosition = position
             }
         }
     }

@@ -170,7 +170,7 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(store.status.has_cached_ddi ? "Ready for Offline & Subway" : "Offline Support Needed Once")
+                    Text(store.status.has_cached_ddi ? "Ready for Offline Mode" : "Offline Support Needed Once")
                         .font(.subheadline.bold())
                     Text(store.status.ddi_message)
                         .font(.caption)
@@ -199,9 +199,9 @@ struct SettingsView: View {
                 .disabled(store.status.ddi_status == "downloading")
             }
         } header: {
-            Text("Subway & Offline Mode")
+            Text("Offline Mode")
         } footer: {
-            Text("Once cached and locked, your pin works completely offline—even underground on the MTA. If signal flickers, PinLock automatically reconnects. You only need internet once after restarting your iPhone.")
+            Text("Once cached and locked, your pin works completely offline—even underground in subways, tunnels, or Airplane Mode. If signal flickers, PinLock automatically reconnects. You only need internet once after restarting your iPhone.")
         }
     }
 
@@ -214,8 +214,8 @@ struct SettingsView: View {
                 Label("Open 3-Step Setup Guide", systemImage: "book.pages")
             }
 
-            DisclosureGroup("Will it work underground in the subway?") {
-                Text("Yes. Everything runs directly on your iPhone over a local WireGuard loopback (127.0.0.1), so no Wi-Fi or cell service is required while riding the subway. PinLock also monitors signal changes and reconnects within seconds if iOS pauses the tunnel.")
+            DisclosureGroup("Will it work offline or underground?") {
+                Text("Yes. Everything runs directly on your iPhone over a local WireGuard loopback (127.0.0.1), so no Wi-Fi or cell service is required while underground, on flights, or in poor reception. PinLock also monitors signal changes and reconnects within seconds if iOS pauses the tunnel.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, PinLockDesign.Spacing.xxSmall)

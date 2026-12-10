@@ -149,7 +149,7 @@ async fn connect_usb() -> Result<UsbmuxdProvider, String> {
                 "Could not talk to Apple's USB service (usbmuxd): {e:?}\n\
                  Fix on Windows: Install the free 'Apple Devices' (or iTunes) app from the Microsoft Store,\n\
                  open it once, plug in your iPhone, and tap 'Trust' on the iPhone.\n\
-                 Also close 3uTools if it is open."
+                 Run only one iPhone/USB management app at a time so they do not conflict."
             )
         })?;
 
@@ -169,26 +169,23 @@ async fn connect_usb() -> Result<UsbmuxdProvider, String> {
                1. Plug your iPhone into the PC with a data-capable USB cable.\n\
                2. Unlock your iPhone and keep the screen awake.\n\
                3. If iOS asks 'Trust This Computer?', tap Trust and enter your passcode.\n\
-               4. Close 3uTools if open, then run PinLock-Setup again."
+               4. Run only one iPhone/USB management app at a time, then try PinLock-Setup again."
                 .to_string(),
         );
     };
 
-    println!(
-        "  Connected: UDID={} (connection={:?})",
-        dev.udid, dev.connection_type
-    );
+    println!("  Connected to iPhone (connection={:?})", dev.connection_type);
     Ok(dev.to_provider(addr, "PinLockSetup"))
 }
 
 fn find_pinlock_bundle_id(apps: &HashMap<String, plist::Value>) -> Option<String> {
-    if apps.contains_key("com.vemast.pinlock") {
-        return Some("com.vemast.pinlock".to_string());
+    if apps.contains_key("org.pinlock.app") {
+        return Some("org.pinlock.app".to_string());
     }
 
     let mut pref_matches: Vec<String> = apps
         .keys()
-        .filter(|id| id.to_ascii_lowercase().starts_with("com.vemast.pinlock"))
+        .filter(|id| id.to_ascii_lowercase().starts_with("org.pinlock.app"))
         .cloned()
         .collect();
     pref_matches.sort();
@@ -293,7 +290,7 @@ async fn push_pairing_bytes(
     let mut afc = house_arrest
         .vend_documents(bundle_id)
         .await
-        .map_err(|e| format!("Could not open PinLock Documents folder ({bundle_id}): {e:?}"))?;
+        .map_err(|e| format!("Could not open PinLock Documents folder: {e:?}"))?;
 
     if let Err(e) = afc.mk_dir(PINLOCK_DOCS_DIR).await {
         // Ignore directory-already-exists; inspect /Documents if something else failed later.
@@ -304,7 +301,7 @@ async fn push_pairing_bytes(
         .open(PINLOCK_RP_DEST, AfcFopenMode::WrOnly)
         .await
         .map_err(|e| {
-            format!("Failed opening {PINLOCK_RP_DEST} inside {bundle_id}: {e:?}")
+            format!("Failed opening {PINLOCK_RP_DEST} inside PinLock: {e:?}")
         })?;
 
     fd.write_entire(bytes)
@@ -328,7 +325,7 @@ async fn push_pairing_bytes(
         ));
     }
 
-    println!("  Verified {} bytes inside {bundle_id}{PINLOCK_RP_DEST}", info.size);
+    println!("  Verified {} bytes installed inside PinLock", info.size);
     Ok(())
 }
 
@@ -346,7 +343,7 @@ async fn cmd_setup() -> Result<(), String> {
     println!("[3/5] Checking if PinLock is installed on this iPhone...");
     let bundle_id = lookup_pinlock_bundle(&provider).await?;
     match &bundle_id {
-        Some(id) => println!("  Found PinLock app: {id}"),
+        Some(_) => println!("  Found PinLock app on iPhone"),
         None => println!("  Note: PinLock app is not installed yet (will still generate backup file)."),
     }
 
@@ -399,9 +396,9 @@ async fn cmd_push(rp_path: &Path) -> Result<(), String> {
         "PinLock is not installed on this iPhone yet. Install PinLock.ipa via iLoader first."
             .to_string()
     })?;
-    println!("Found PinLock bundle: {bundle_id}");
+    println!("Found PinLock app on iPhone");
     push_pairing_bytes(&provider, &bundle_id, &bytes).await?;
-    println!("SUCCESS: Pushed {} directly into {bundle_id}!", rp_path.display());
+    println!("SUCCESS: Pushed {} directly into PinLock!", rp_path.display());
     Ok(())
 }
 
@@ -800,16 +797,16 @@ mod tests {
     fn find_bundle_prefers_exact_and_matches_team_suffix() {
         let mut apps = HashMap::new();
         apps.insert("com.example.other".to_string(), app_entry("Other"));
-        apps.insert("com.vemast.pinlock.9XYZ123456".to_string(), app_entry("PinLock"));
+        apps.insert("org.pinlock.app.9XYZ123456".to_string(), app_entry("PinLock"));
         assert_eq!(
             find_pinlock_bundle_id(&apps),
-            Some("com.vemast.pinlock.9XYZ123456".to_string())
+            Some("org.pinlock.app.9XYZ123456".to_string())
         );
 
-        apps.insert("com.vemast.pinlock".to_string(), app_entry("PinLock"));
+        apps.insert("org.pinlock.app".to_string(), app_entry("PinLock"));
         assert_eq!(
             find_pinlock_bundle_id(&apps),
-            Some("com.vemast.pinlock".to_string())
+            Some("org.pinlock.app".to_string())
         );
     }
 
