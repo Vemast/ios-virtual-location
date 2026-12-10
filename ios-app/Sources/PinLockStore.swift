@@ -239,7 +239,7 @@ final class PinLockStore {
             } else if prevState == "pairing" && decoded.state == "idle" && decoded.pairing_mode == "remote_pairing" {
                 successHaptic += 1
                 showToast("iPhone Paired", subtitle: "Ready to lock locations", icon: "checkmark.seal.fill", style: .success)
-            } else if ["resetting", "locked", "reconnecting", "error", "connecting", "starting_vpn", "mounting_ddi"].contains(&prevState)
+            } else if ["resetting", "locked", "reconnecting", "error", "connecting", "starting_vpn", "mounting_ddi"].contains(prevState)
                 && decoded.state == "idle"
             {
                 keepAlive.setKeepAliveActive(false)
