@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 idevice = { version = "0.1.68", default-features = false, features = [
     "ring",
     "tcp",
+    "remote_pairing",
     "core_device_proxy",
     "tunnel_tcp_stack",
     "rsd",

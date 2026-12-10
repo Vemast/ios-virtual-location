@@ -64,7 +64,7 @@ struct ContentView: View {
                     searchResultsList
                 }
                 Spacer()
-                if !store.status.has_pairing_file {
+                if !store.status.has_pairing_file || store.status.pairing_mode == "legacy_lockdown" {
                     setupReminderBanner
                 }
                 bottomPanel
@@ -177,6 +177,7 @@ struct ContentView: View {
     private var statusTitle: String {
         switch store.status.state {
         case "locked": return "Location Locked"
+        case "pairing": return "Pairing..."
         case "starting_vpn": return "Starting WireGuard..."
         case "connecting": return "Connecting..."
         case "mounting_ddi": return "Mounting DDI..."
@@ -250,7 +251,11 @@ struct ContentView: View {
             HStack {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.yellow)
-                Text("Setup needed: Import pairing file & WireGuard config")
+                Text(
+                    store.status.pairing_mode == "legacy_lockdown"
+                        ? "iOS 27 needs Remote Pairing (.rppairing) — open Setup"
+                        : "Setup needed: Import pairing file & WireGuard config"
+                )
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                 Spacer()

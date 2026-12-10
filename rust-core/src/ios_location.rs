@@ -7,31 +7,40 @@ use idevice::dvt::message::AuxValue;
 use idevice::dvt::remote_server::RemoteServerClient;
 use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
+use idevice::remote_pairing::{
+    RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native,
+};
 use idevice::rsd::RsdHandshake;
 use idevice::services::core_device_proxy::CoreDeviceProxy;
+use idevice::tcp::adapter::Adapter;
 use idevice::tcp::handle::AdapterHandle;
 use idevice::{IdeviceService, ReadWrite};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::time::{Duration, interval, timeout};
 
 use crate::ddi::{
     download_ddi_if_needed, ensure_personalized_ddi_mounted, ensure_personalized_ddi_mounted_rsd,
-    has_cached_ddi, query_device_info,
+    has_cached_ddi, query_device_info, query_ecid_rsd,
 };
 use crate::logger::log_info;
 use crate::wg_loopback::{DEFAULT_WG_PORT, WgKeyBundle, WgReflectorHandle};
 
-const PAIRING_FILENAME: &str = "pairing.mobiledevicepairing";
+const LEGACY_PAIRING_FILENAME: &str = "pairing.mobiledevicepairing";
+const RP_PAIRING_FILENAME: &str = "rp_pairing.plist";
 const CONFIG_FILENAME: &str = "pinlock_config.json";
 const LOCKDOWN_PORT: u16 = 62078;
+const DEFAULT_RP_PORT: u16 = 49152;
 const DTSERVICEHUB_SERVICE: &str = "com.apple.instruments.dtservicehub";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 struct PersistedConfig {
     device_ip: String,
     use_internal_wg: bool,
+    rp_port: u16,
 }
 
 impl Default for PersistedConfig {
@@ -39,6 +48,7 @@ impl Default for PersistedConfig {
         Self {
             device_ip: "10.7.0.1".to_string(),
             use_internal_wg: true,
+            rp_port: DEFAULT_RP_PORT,
         }
     }
 }
@@ -52,9 +62,11 @@ pub struct EngineStatus {
     pub wg_running: bool,
     pub wg_port: u16,
     pub has_pairing_file: bool,
+    pub pairing_mode: String,
     pub has_cached_ddi: bool,
     pub device_ip: String,
     pub use_internal_wg: bool,
+    pub rp_port: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +83,23 @@ struct SharedState {
 enum EngineCmd {
     Lock { lat: f64, lng: f64 },
     Reset,
+}
+
+enum TunnelGuard {
+    Legacy(AdapterHandle),
+    RemotePairing {
+        _rp_client: RemotePairingClient<RpPairingSocket<TcpStream>>,
+        _adapter: AdapterHandle,
+    },
+}
+
+impl TunnelGuard {
+    fn adapter_mut(&mut self) -> &mut AdapterHandle {
+        match self {
+            Self::Legacy(h) => h,
+            Self::RemotePairing { _adapter, .. } => _adapter,
+        }
+    }
 }
 
 pub struct PinLockEngine {
@@ -154,21 +183,44 @@ pub fn engine() -> Result<&'static PinLockEngine, String> {
 }
 
 impl PinLockEngine {
-    pub fn pairing_path(&self) -> PathBuf {
-        self.data_dir.join(PAIRING_FILENAME)
+    pub fn legacy_pairing_path(&self) -> PathBuf {
+        self.data_dir.join(LEGACY_PAIRING_FILENAME)
+    }
+
+    pub fn rp_pairing_path(&self) -> PathBuf {
+        self.data_dir.join(RP_PAIRING_FILENAME)
+    }
+
+    pub fn pairing_mode(&self) -> &'static str {
+        if self.rp_pairing_path().exists() {
+            "remote_pairing"
+        } else if self.legacy_pairing_path().exists() {
+            "legacy_lockdown"
+        } else {
+            "none"
+        }
     }
 
     pub fn has_pairing_file(&self) -> bool {
-        self.pairing_path().exists()
+        self.pairing_mode() != "none"
     }
 
     pub fn save_pairing_file(&self, bytes: &[u8]) -> Result<(), String> {
-        PairingFile::from_bytes(bytes)
-            .map_err(|e| format!("invalid .mobiledevicepairing file: {e:?}"))?;
-        std::fs::write(self.pairing_path(), bytes)
-            .map_err(|e| format!("failed saving pairing file: {e}"))?;
-        log_info("Saved and validated .mobiledevicepairing file");
-        Ok(())
+        if RpPairingFile::from_bytes(bytes).is_ok() {
+            std::fs::write(self.rp_pairing_path(), bytes)
+                .map_err(|e| format!("failed saving Remote Pairing file: {e}"))?;
+            log_info("Saved and validated Remote Pairing (.rppairing) file");
+            return Ok(());
+        }
+
+        if PairingFile::from_bytes(bytes).is_ok() {
+            std::fs::write(self.legacy_pairing_path(), bytes)
+                .map_err(|e| format!("failed saving legacy Lockdown pairing file: {e}"))?;
+            log_info("Saved legacy Lockdown pairing file (iOS 26.4+/27 requires Remote Pairing)");
+            return Ok(());
+        }
+
+        Err("file is neither a Remote Pairing (.rppairing) nor Lockdown pairing plist".to_string())
     }
 
     pub fn get_wg_config(&self) -> String {
@@ -186,14 +238,13 @@ impl PinLockEngine {
             .parse::<IpAddr>()
             .map_err(|e| format!("invalid IP address '{trimmed}': {e}"))?;
 
-        let new_cfg = PersistedConfig {
-            device_ip: trimmed.to_string(),
-            use_internal_wg,
-        };
-        save_config(&self.data_dir, &new_cfg)?;
+        let mut updated = current_config(&self.shared);
+        updated.device_ip = trimmed.to_string();
+        updated.use_internal_wg = use_internal_wg;
+        save_config(&self.data_dir, &updated)?;
 
         if let Ok(mut guard) = self.shared.lock() {
-            guard.config = new_cfg;
+            guard.config = updated;
         }
 
         if use_internal_wg {
@@ -205,6 +256,58 @@ impl PinLockEngine {
         log_info(format!(
             "Updated config: ip={trimmed}, internal_wg={use_internal_wg}"
         ));
+        Ok(())
+    }
+
+    pub fn set_rp_port(&self, port: u16) -> Result<(), String> {
+        if port == 0 {
+            return Err("invalid port 0".to_string());
+        }
+        let mut updated = current_config(&self.shared);
+        if updated.rp_port == port {
+            return Ok(());
+        }
+        updated.rp_port = port;
+        save_config(&self.data_dir, &updated)?;
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.config = updated;
+        }
+        log_info(format!("Remote Pairing port set to {port}"));
+        Ok(())
+    }
+
+    pub fn pair_on_device(&self) -> Result<(), String> {
+        let data_dir = self.data_dir.clone();
+        let wg_keys = self.wg_keys.clone();
+        let wg_handle = self.wg_handle.clone();
+        let shared = self.shared.clone();
+
+        self.rt.spawn(async move {
+            let cfg = current_config(&shared);
+            if cfg.use_internal_wg {
+                let _ = start_wg_inner(wg_keys, wg_handle, shared.clone()).await;
+            }
+            update_status(
+                &shared,
+                "pairing",
+                format!(
+                    "Pairing on {}:{} (tap Allow if prompted)...",
+                    cfg.device_ip, cfg.rp_port
+                ),
+                None,
+                None,
+            );
+
+            match pair_remote_on_device(data_dir, cfg).await {
+                Ok(()) => {
+                    update_status(&shared, "idle", "Remote Pairing saved and ready!", None, None);
+                }
+                Err(e) => {
+                    log_info(format!("On-device Remote Pairing failed: {e}"));
+                    update_status(&shared, "error", format!("Pairing failed: {e}"), None, None);
+                }
+            }
+        });
         Ok(())
     }
 
@@ -285,12 +388,39 @@ impl PinLockEngine {
             wg_running: snap.wg_running,
             wg_port: snap.wg_port,
             has_pairing_file: self.has_pairing_file(),
+            pairing_mode: self.pairing_mode().to_string(),
             has_cached_ddi: self.has_cached_ddi(),
             device_ip: snap.config.device_ip,
             use_internal_wg: snap.config.use_internal_wg,
+            rp_port: snap.config.rp_port,
         };
         serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())
     }
+}
+
+async fn pair_remote_on_device(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), String> {
+    let addr = format!("{}:{}", cfg.device_ip, cfg.rp_port);
+    log_info(format!("Connecting to remotepairingd at {addr}..."));
+    let stream = timeout(Duration::from_secs(6), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("Timed out connecting to {addr} (ensure WireGuard is ON)"))?
+        .map_err(|e| format!("Cannot connect to {addr}: {e}"))?;
+
+    let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), "PinLock");
+    let mut rp_file = RpPairingFile::generate("PinLock");
+
+    client
+        .pair(&mut rp_file, || async { "000000".to_string() })
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+
+    rp_file
+        .write_to_file(data_dir.join(RP_PAIRING_FILENAME))
+        .await
+        .map_err(|e| format!("failed saving rp_pairing.plist: {e:?}"))?;
+
+    log_info("On-device Remote Pairing completed and saved!");
+    Ok(())
 }
 
 async fn start_wg_inner(
@@ -486,8 +616,8 @@ async fn wait_or_cancel(
     }
 }
 
-fn load_provider(data_dir: &Path, cfg: &PersistedConfig) -> Result<TcpProvider, String> {
-    let pairing_path = data_dir.join(PAIRING_FILENAME);
+fn load_legacy_provider(data_dir: &Path, cfg: &PersistedConfig) -> Result<TcpProvider, String> {
+    let pairing_path = data_dir.join(LEGACY_PAIRING_FILENAME);
     let bytes = std::fs::read(&pairing_path)
         .map_err(|e| format!("failed reading pairing file: {e}"))?;
     let pairing_file = PairingFile::from_bytes(&bytes)
@@ -505,11 +635,98 @@ fn load_provider(data_dir: &Path, cfg: &PersistedConfig) -> Result<TcpProvider, 
     })
 }
 
+async fn open_remote_pairing_rsd(
+    data_dir: &Path,
+    cfg: &PersistedConfig,
+) -> Result<(TunnelGuard, RsdHandshake), String> {
+    let rp_path = data_dir.join(RP_PAIRING_FILENAME);
+    let mut rp_file = RpPairingFile::read_from_file(&rp_path)
+        .await
+        .map_err(|e| format!("failed loading rp_pairing.plist: {e:?}"))?;
+
+    let rp_addr = format!("{}:{}", cfg.device_ip, cfg.rp_port);
+    log_info(format!("Connecting to remotepairingd at {rp_addr}..."));
+    let rp_stream = timeout(Duration::from_secs(6), TcpStream::connect(&rp_addr))
+        .await
+        .map_err(|_| format!("Timed out connecting to {rp_addr} (check WireGuard + rp_port)"))?
+        .map_err(|e| format!("Cannot connect to {rp_addr}: {e}"))?;
+
+    let mut rp_client = RemotePairingClient::new(RpPairingSocket::new(rp_stream), "PinLock");
+
+    timeout(Duration::from_secs(8), rp_client.attempt_pair_verify())
+        .await
+        .map_err(|_| "Timed out during attemptPairVerify".to_string())?
+        .map_err(|e| format!("attemptPairVerify failed: {e:?}"))?;
+
+    timeout(Duration::from_secs(8), rp_client.validate_pairing(&mut rp_file))
+        .await
+        .map_err(|_| "Timed out validating Remote Pairing".to_string())?
+        .map_err(|e| format!("Remote Pairing validate failed (re-pair via pinlock-cli): {e:?}"))?;
+
+    let tunnel_port = timeout(Duration::from_secs(8), rp_client.create_tcp_listener())
+        .await
+        .map_err(|_| "Timed out creating Remote Pairing TCP listener".to_string())?
+        .map_err(|e| format!("create_tcp_listener failed: {e:?}"))?;
+
+    let tun_addr = format!("{}:{}", cfg.device_ip, tunnel_port);
+    log_info(format!("Opening TLS-PSK CDTunnel on {tun_addr}..."));
+    let tunnel_stream = timeout(Duration::from_secs(6), TcpStream::connect(&tun_addr))
+        .await
+        .map_err(|_| format!("Timed out connecting to CDTunnel port {tunnel_port}"))?
+        .map_err(|e| format!("CDTunnel TCP connect failed: {e}"))?;
+
+    let cd_tunnel = timeout(
+        Duration::from_secs(10),
+        connect_tls_psk_tunnel_native(tunnel_stream, rp_client.encryption_key()),
+    )
+    .await
+    .map_err(|_| "Timed out during TLS-PSK CDTunnel handshake".to_string())?
+    .map_err(|e| format!("TLS-PSK CDTunnel failed: {e:?}"))?;
+
+    let rsd_port = cd_tunnel.info.server_rsd_port;
+    let our_ip: IpAddr = cd_tunnel
+        .info
+        .client_address
+        .parse()
+        .map_err(|e| format!("bad tunnel client IP: {e}"))?;
+    let their_ip: IpAddr = cd_tunnel
+        .info
+        .server_address
+        .parse()
+        .map_err(|e| format!("bad tunnel server IP: {e}"))?;
+    let mtu = cd_tunnel.info.mtu as usize;
+
+    log_info(format!("CDTunnel ready (RSD port {rsd_port}, MTU {mtu})"));
+
+    let mut adapter = Adapter::new(Box::new(cd_tunnel.into_inner()), our_ip, their_ip);
+    adapter.set_mss(mtu.saturating_sub(60));
+    let mut handle = adapter.to_async_handle();
+
+    let rsd_stream = timeout(Duration::from_secs(10), handle.connect(rsd_port))
+        .await
+        .map_err(|_| "Timed out connecting RSD port".to_string())?
+        .map_err(|e| format!("RSD connect failed: {e:?}"))?;
+
+    let handshake = timeout(Duration::from_secs(10), RsdHandshake::new(rsd_stream))
+        .await
+        .map_err(|_| "Timed out during RSD handshake".to_string())?
+        .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
+
+    log_info(format!("RSD handshake complete ({} services)", handshake.services.len()));
+    Ok((
+        TunnelGuard::RemotePairing {
+            _rp_client: rp_client,
+            _adapter: handle,
+        },
+        handshake,
+    ))
+}
+
 async fn open_coredevice_rsd(
     data_dir: &Path,
     cfg: &PersistedConfig,
-) -> Result<(AdapterHandle, RsdHandshake), String> {
-    let provider = load_provider(data_dir, cfg)?;
+) -> Result<(TunnelGuard, RsdHandshake), String> {
+    let provider = load_legacy_provider(data_dir, cfg)?;
     let proxy = timeout(Duration::from_secs(10), CoreDeviceProxy::connect(&provider))
         .await
         .map_err(|_| "Timed out connecting CoreDeviceProxy".to_string())?
@@ -534,7 +751,7 @@ async fn open_coredevice_rsd(
         .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
 
     log_info(format!("RSD handshake complete ({} services)", handshake.services.len()));
-    Ok((handle, handshake))
+    Ok((TunnelGuard::Legacy(handle), handshake))
 }
 
 async fn connect_location_client(
@@ -543,7 +760,68 @@ async fn connect_location_client(
     shared: Arc<Mutex<SharedState>>,
     lat: f64,
     lng: f64,
-) -> Result<(AdapterHandle, RemoteServerClient<Box<dyn ReadWrite + 'static>>), String> {
+) -> Result<(TunnelGuard, RemoteServerClient<Box<dyn ReadWrite + 'static>>), String> {
+    let use_rp = data_dir.join(RP_PAIRING_FILENAME).exists();
+
+    if use_rp {
+        update_status(
+            &shared,
+            "connecting",
+            format!("Opening Remote Pairing tunnel ({}:{})...", cfg.device_ip, cfg.rp_port),
+            Some(lat),
+            Some(lng),
+        );
+        let (mut guard, mut handshake) = open_remote_pairing_rsd(&data_dir, &cfg).await?;
+
+        if !handshake.services.contains_key(DTSERVICEHUB_SERVICE) {
+            log_info(format!("{DTSERVICEHUB_SERVICE} not advertised yet; mounting Personalized DDI over RSD..."));
+            update_status(
+                &shared,
+                "mounting_ddi",
+                "Mounting Personalized Developer Disk Image...",
+                Some(lat),
+                Some(lng),
+            );
+            let ecid = query_ecid_rsd(guard.adapter_mut(), &handshake).await?;
+            ensure_personalized_ddi_mounted_rsd(
+                guard.adapter_mut(),
+                &mut handshake,
+                ecid,
+                data_dir.clone(),
+            )
+            .await?;
+
+            drop(guard);
+            update_status(
+                &shared,
+                "connecting",
+                "Reopening Remote Pairing tunnel...",
+                Some(lat),
+                Some(lng),
+            );
+            let reopened = open_remote_pairing_rsd(&data_dir, &cfg).await?;
+            guard = reopened.0;
+            handshake = reopened.1;
+        }
+
+        let dt_port = handshake
+            .services
+            .get(DTSERVICEHUB_SERVICE)
+            .map(|s| s.port)
+            .ok_or_else(|| {
+                format!("{DTSERVICEHUB_SERVICE} not found in RSD services even after DDI mount")
+            })?;
+
+        let dt_stream = timeout(Duration::from_secs(10), guard.adapter_mut().connect(dt_port))
+            .await
+            .map_err(|_| "Timed out opening dtservicehub".to_string())?
+            .map_err(|e| format!("dtservicehub connect failed: {e:?}"))?;
+        let mut remote = RemoteServerClient::new(dt_stream);
+        send_dtx_handshake(&mut remote).await;
+        return Ok((guard, remote));
+    }
+
+    // Legacy Lockdown path (pre-iOS 26.4 only)
     update_status(
         &shared,
         "connecting",
@@ -551,16 +829,27 @@ async fn connect_location_client(
         Some(lat),
         Some(lng),
     );
-    log_info(format!("Connecting to {}:{}", cfg.device_ip, LOCKDOWN_PORT));
+    log_info(format!(
+        "Using legacy Lockdown pairing at {}:{} (iOS 26.4+/27 requires Remote Pairing)",
+        cfg.device_ip, LOCKDOWN_PORT
+    ));
 
     let probe_addr = format!("{}:{}", cfg.device_ip, LOCKDOWN_PORT);
-    match timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&probe_addr)).await {
+    match timeout(Duration::from_secs(5), TcpStream::connect(&probe_addr)).await {
         Ok(Ok(stream)) => drop(stream),
         Ok(Err(e)) => return Err(format!("Cannot connect to {probe_addr}: {e}")),
         Err(_) => return Err(format!("Timed out reaching {probe_addr}")),
     }
 
-    let ecid = query_device_info(load_provider(&data_dir, &cfg)?).await?;
+    let ecid = query_device_info(load_legacy_provider(&data_dir, &cfg)?)
+        .await
+        .map_err(|e| {
+            if e.contains("BrokenPipe") {
+                format!("{e} — iOS 26.4+/27 blocks Lockdown over VPN; import a Remote Pairing (.rppairing) file in Setup")
+            } else {
+                e
+            }
+        })?;
 
     update_status(
         &shared,
@@ -569,7 +858,7 @@ async fn connect_location_client(
         Some(lat),
         Some(lng),
     );
-    let (mut handle, mut handshake) = open_coredevice_rsd(&data_dir, &cfg).await?;
+    let (mut guard, mut handshake) = open_coredevice_rsd(&data_dir, &cfg).await?;
 
     if !handshake.services.contains_key(DTSERVICEHUB_SERVICE) {
         log_info(format!("{DTSERVICEHUB_SERVICE} not advertised yet; mounting Personalized DDI..."));
@@ -582,7 +871,7 @@ async fn connect_location_client(
         );
 
         let rsd_res = ensure_personalized_ddi_mounted_rsd(
-            &mut handle,
+            guard.adapter_mut(),
             &mut handshake,
             ecid,
             data_dir.clone(),
@@ -592,14 +881,14 @@ async fn connect_location_client(
         if let Err(rsd_err) = rsd_res {
             log_info(format!("RSD DDI mount unavailable ({rsd_err}), trying Lockdown..."));
             ensure_personalized_ddi_mounted(
-                load_provider(&data_dir, &cfg)?,
+                load_legacy_provider(&data_dir, &cfg)?,
                 ecid,
                 data_dir.clone(),
             )
             .await?;
         }
 
-        drop(handle);
+        drop(guard);
         update_status(
             &shared,
             "connecting",
@@ -608,7 +897,7 @@ async fn connect_location_client(
             Some(lng),
         );
         let reopened = open_coredevice_rsd(&data_dir, &cfg).await?;
-        handle = reopened.0;
+        guard = reopened.0;
         handshake = reopened.1;
     }
 
@@ -620,15 +909,14 @@ async fn connect_location_client(
             format!("{DTSERVICEHUB_SERVICE} not found in RSD services even after DDI mount")
         })?;
 
-    let dt_stream = timeout(Duration::from_secs(10), handle.connect(dt_port))
+    let dt_stream = timeout(Duration::from_secs(10), guard.adapter_mut().connect(dt_port))
         .await
         .map_err(|_| "Timed out opening dtservicehub".to_string())?
         .map_err(|e| format!("dtservicehub connect failed: {e:?}"))?;
     let mut remote = RemoteServerClient::new(dt_stream);
-
     send_dtx_handshake(&mut remote).await;
 
-    Ok((handle, remote))
+    Ok((guard, remote))
 }
 
 async fn send_dtx_handshake(remote: &mut RemoteServerClient<Box<dyn ReadWrite + 'static>>) {
@@ -661,7 +949,7 @@ async fn run_location_session(
 ) -> SessionOutcome {
     let (mut cur_lat, mut cur_lng) = initial_target;
 
-    let (_adapter_handle, mut remote) = match connect_location_client(
+    let (_tunnel_guard, mut remote) = match connect_location_client(
         data_dir,
         cfg,
         shared.clone(),
@@ -785,13 +1073,18 @@ async fn run_location_session(
 }
 
 async fn one_shot_clear(data_dir: PathBuf, cfg: PersistedConfig) -> Result<(), String> {
-    let (mut handle, handshake) = open_coredevice_rsd(&data_dir, &cfg).await?;
+    let (mut guard, handshake) = if data_dir.join(RP_PAIRING_FILENAME).exists() {
+        open_remote_pairing_rsd(&data_dir, &cfg).await?
+    } else {
+        open_coredevice_rsd(&data_dir, &cfg).await?
+    };
+
     let dt_port = handshake
         .services
         .get(DTSERVICEHUB_SERVICE)
         .map(|s| s.port)
         .ok_or_else(|| "dtservicehub not found".to_string())?;
-    let dt_stream = timeout(Duration::from_secs(5), handle.connect(dt_port))
+    let dt_stream = timeout(Duration::from_secs(5), guard.adapter_mut().connect(dt_port))
         .await
         .map_err(|_| "timeout".to_string())?
         .map_err(|e| format!("{e:?}"))?;

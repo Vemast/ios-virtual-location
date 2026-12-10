@@ -37,6 +37,12 @@
 	<string>PinLock reads CoreLocation to display your current/simulated GPS coordinates and maintain location lock in the background.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>PinLock uses background location permission to keep your locked virtual location active when you switch apps or lock the screen.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PinLock discovers Apple's local Remote Pairing service over your WireGuard loopback tunnel.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotepairing._tcp</string>
+	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

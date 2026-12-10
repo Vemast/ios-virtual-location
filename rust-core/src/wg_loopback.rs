@@ -84,7 +84,7 @@ impl WgKeyBundle {
 
     pub fn render_client_conf(&self, port: u16) -> String {
         format!(
-            "[Interface]\nPrivateKey = {}\nAddress = 10.7.0.2/24\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 10.7.0.1/32\nEndpoint = 127.0.0.1:{}\nPersistentKeepalive = 25\n",
+            "[Interface]\nPrivateKey = {}\nAddress = 10.7.0.2/30\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 10.7.0.1/32\nEndpoint = 127.0.0.1:{}\nPersistentKeepalive = 25\n",
             self.client_private_b64, self.server_public_b64, port
         )
     }
@@ -323,7 +323,7 @@ mod tests {
         assert!(bundle.decode_server_private().is_ok());
         assert!(bundle.decode_client_public().is_ok());
         let conf = bundle.render_client_conf(51820);
-        assert!(conf.contains("Address = 10.7.0.2/24"));
+        assert!(conf.contains("Address = 10.7.0.2/30"));
         assert!(conf.contains("AllowedIPs = 10.7.0.1/32"));
         assert!(conf.contains("Endpoint = 127.0.0.1:51820"));
         assert!(conf.contains(&bundle.client_private_b64));

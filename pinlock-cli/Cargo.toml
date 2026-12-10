@@ -1,0 +1,23 @@
+[package]
+name = "pinlock-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+idevice = { version = "0.1.68", default-features = false, features = [
+    "ring",
+    "usbmuxd",
+    "remote_pairing",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "xpc",
+    "dvt",
+    "location_simulation",
+    "mobile_image_mounter",
+    "tss",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "fs", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+plist = "1.8"

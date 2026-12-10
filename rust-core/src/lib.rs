@@ -83,6 +83,28 @@ pub extern "C" fn pinlock_set_config(device_ip: *const c_char, use_internal_wg: 
 }
 
 #[no_mangle]
+pub extern "C" fn pinlock_set_rp_port(port: u16) -> i32 {
+    match engine().and_then(|e| e.set_rp_port(port)) {
+        Ok(()) => 0,
+        Err(err) => {
+            log_info(format!("set_rp_port error: {err}"));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pinlock_pair_on_device() -> i32 {
+    match engine().and_then(|e| e.pair_on_device()) {
+        Ok(()) => 0,
+        Err(err) => {
+            log_info(format!("pair_on_device error: {err}"));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn pinlock_start_wg() -> i32 {
     match engine().and_then(|e| e.start_wg()) {
         Ok(()) => 0,

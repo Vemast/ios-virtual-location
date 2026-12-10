@@ -8,6 +8,7 @@ struct SetupView: View {
 
     @State private var showPairingImporter = false
     @State private var deviceIPInput = "10.7.0.1"
+    @State private var rpPortInput = "49152"
     @State private var useInternalWG = true
     @State private var copiedConfig = false
     @State private var copiedLogs = false
@@ -28,7 +29,11 @@ struct SetupView: View {
             }
             .onAppear {
                 deviceIPInput = store.status.device_ip
+                rpPortInput = String(store.status.rp_port)
                 useInternalWG = store.status.use_internal_wg
+            }
+            .onChange(of: store.status.rp_port) { _, newPort in
+                rpPortInput = String(newPort)
             }
             .fileImporter(
                 isPresented: $showPairingImporter,
@@ -42,25 +47,93 @@ struct SetupView: View {
         }
     }
 
+    private var pairingBadgeTitle: String {
+        switch store.status.pairing_mode {
+        case "remote_pairing":
+            return "Remote Pairing Ready (iOS 26/27)"
+        case "legacy_lockdown":
+            return "Legacy Lockdown File (Use Remote Pairing for iOS 27)"
+        default:
+            return "Pairing File Missing"
+        }
+    }
+
+    private var pairingBadgeIcon: String {
+        switch store.status.pairing_mode {
+        case "remote_pairing":
+            return "checkmark.seal.fill"
+        case "legacy_lockdown":
+            return "exclamationmark.triangle.fill"
+        default:
+            return "xmark.circle.fill"
+        }
+    }
+
+    private var pairingBadgeColor: Color {
+        switch store.status.pairing_mode {
+        case "remote_pairing":
+            return .green
+        case "legacy_lockdown":
+            return .orange
+        default:
+            return .red
+        }
+    }
+
     private var pairingSection: some View {
         Section {
             HStack {
-                Label(
-                    store.status.has_pairing_file ? "Pairing File Imported" : "Pairing File Missing",
-                    systemImage: store.status.has_pairing_file ? "checkmark.seal.fill" : "xmark.circle.fill"
-                )
-                .foregroundStyle(store.status.has_pairing_file ? .green : .red)
+                Label(pairingBadgeTitle, systemImage: pairingBadgeIcon)
+                    .foregroundStyle(pairingBadgeColor)
             }
 
             Button {
                 showPairingImporter = true
             } label: {
-                Label("Import .mobiledevicepairing File", systemImage: "doc.badge.plus")
+                Label("Import Remote Pairing (.rppairing / .plist)", systemImage: "doc.badge.plus")
+            }
+
+            Button {
+                store.pairOnDevice()
+            } label: {
+                Label(
+                    store.status.state == "pairing"
+                        ? "Pairing (check iOS prompt)..."
+                        : "Pair Directly On-Device (WireGuard ON)",
+                    systemImage: "link.badge.plus"
+                )
+            }
+            .disabled(store.status.state == "pairing")
+
+            HStack {
+                Text("RemotePairing Port")
+                Spacer()
+                TextField("49152", text: $rpPortInput)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 90)
+                Button("Set") {
+                    if let p = UInt16(rpPortInput.trimmingCharacters(in: .whitespaces)), p > 0 {
+                        store.setRpPort(p)
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+
+            HStack {
+                Text(store.bonjour.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Rescan") {
+                    store.bonjour.start()
+                }
+                .font(.caption)
             }
         } header: {
-            Text("Step 1 · Pairing File")
+            Text("Step 1 · Remote Pairing (iOS 26/27)")
         } footer: {
-            Text("Generate this once on your PC using iLoader (Manage Pairing File) and copy it into the iPhone's Files app.")
+            Text("iOS 26.4+/27 requires a Remote Pairing (.rppairing) file instead of a legacy Lockdown file. Generate one with pinlock-cli.exe on your PC or tap 'Pair Directly On-Device' while WireGuard is ON.")
         }
     }
 
@@ -120,7 +193,7 @@ struct SetupView: View {
             Text("Step 2 · Loopback VPN")
         } footer: {
             if useInternalWG {
-                Text("Tap 'Export PinLock.conf to WireGuard', choose the WireGuard app, and switch the PinLock tunnel ON in WireGuard before locking a location.")
+                Text("PinLock.conf uses 10.7.0.2/30 for iOS 27 compatibility. If upgrading from an earlier build, delete the old PinLock tunnel in WireGuard, re-export PinLock.conf, and switch it ON.")
             } else {
                 Text("Turn on LocalDevVPN (or StosVPN) before locking a location.")
             }
@@ -143,7 +216,7 @@ struct SetupView: View {
                 Label("Pre-download Personalized DDI (~70 MB)", systemImage: "icloud.and.arrow.down")
             }
         } header: {
-            Text("Step 3 · iOS 17+ Developer Image")
+            Text("Step 3 · iOS 17–27 Developer Image")
         } footer: {
             Text("Downloaded automatically on your first lock if not cached yet. Requires internet on first mount after a phone reboot.")
         }

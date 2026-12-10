@@ -151,6 +151,46 @@ pub async fn query_device_info(provider: TcpProvider) -> Result<u64, String> {
         .ok_or_else(|| "UniqueChipID is not an unsigned integer".to_string())
 }
 
+pub async fn query_ecid_rsd(
+    handle: &mut AdapterHandle,
+    handshake: &RsdHandshake,
+) -> Result<u64, String> {
+    if let Some(val) = handshake
+        .properties
+        .get("UniqueChipID")
+        .or_else(|| handshake.properties.get("ECID"))
+        .and_then(|v| v.as_unsigned_integer())
+    {
+        return Ok(val);
+    }
+
+    let port = handshake
+        .services
+        .get("com.apple.mobile.lockdown.remote.trusted")
+        .map(|s| s.port)
+        .ok_or_else(|| "Trusted remote lockdown service not found in RSD".to_string())?;
+
+    let stream = handle
+        .connect(port)
+        .await
+        .map_err(|e| format!("RSD lockdown connect failed: {e:?}"))?;
+    let mut idevice = Idevice::new(Box::new(stream), "PinLock");
+    idevice
+        .rsd_checkin()
+        .await
+        .map_err(|e| format!("RSD lockdown checkin failed: {e:?}"))?;
+    let mut lockdown = LockdownClient::new(idevice);
+
+    let ecid_val = lockdown
+        .get_value(Some("UniqueChipID"), None)
+        .await
+        .map_err(|e| format!("RSD UniqueChipID lookup failed: {e:?}"))?;
+
+    ecid_val
+        .as_unsigned_integer()
+        .ok_or_else(|| "UniqueChipID is not an unsigned integer".to_string())
+}
+
 pub async fn ensure_personalized_ddi_mounted_rsd(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,

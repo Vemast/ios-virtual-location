@@ -1,5 +1,6 @@
 # Sensitive / user-specific files (never commit!)
 *.mobiledevicepairing
+*.rppairing
 *.p12
 *.mobileprovision
 *.cer
@@ -7,10 +8,13 @@
 *.conf
 .env
 wg_keys.json
+.ddi_cache/
 
 # Rust build artifacts
 rust-core/target/
 rust-core/Cargo.lock
+pinlock-cli/target/
+pinlock-cli/Cargo.lock
 
 # Xcode / iOS build artifacts
 ios-app/PinLock.xcodeproj/

@@ -63,3 +63,28 @@ jobs:
           name: PinLock-ipa
           path: dist/PinLock.ipa
           retention-days: 30
+
+  build-cli:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pinlock-cli
+
+      - name: Build Windows USB companion CLI
+        working-directory: pinlock-cli
+        run: cargo build --release
+
+      - name: Upload pinlock-cli.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PinLock-cli-windows
+          path: pinlock-cli/target/release/pinlock-cli.exe
+          retention-days: 30
