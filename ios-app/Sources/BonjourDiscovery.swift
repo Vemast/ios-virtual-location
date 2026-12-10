@@ -1,59 +1,77 @@
 import Foundation
 
-final class BonjourDiscovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    @Published var discoveredPort: UInt16?
-    @Published var statusText: String = "Scanning _remotepairing._tcp..."
+@MainActor
+final class BonjourDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    var onDiscoveredPort: ((UInt16) -> Void)?
+    var onStatusChange: ((String, Bool) -> Void)?
 
     private var browser: NetServiceBrowser?
     private var resolvingServices: [NetService] = []
+    private var timeoutTask: Task<Void, Never>?
 
     func start() {
         stop()
-        let b = NetServiceBrowser()
-        b.delegate = self
-        browser = b
-        statusText = "Scanning _remotepairing._tcp..."
-        b.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
+        let browser = NetServiceBrowser()
+        browser.delegate = self
+        self.browser = browser
+        onStatusChange?("Scanning for Apple Pairing service…", true)
+        browser.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
+
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, let self else { return }
+            if self.resolvingServices.isEmpty {
+                self.onStatusChange?("Using default port (49152)", false)
+            }
+        }
     }
 
     func stop() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         browser?.stop()
         browser = nil
         resolvingServices.forEach { $0.stop() }
         resolvingServices.removeAll()
     }
 
-    func netServiceBrowser(
+    nonisolated func netServiceBrowser(
         _ browser: NetServiceBrowser,
         didFind service: NetService,
         moreComing: Bool
     ) {
-        service.delegate = self
-        resolvingServices.append(service)
-        service.resolve(withTimeout: 5.0)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            service.delegate = self
+            self.resolvingServices.append(service)
+            service.resolve(withTimeout: 5.0)
+        }
     }
 
-    func netServiceBrowser(
+    nonisolated func netServiceBrowser(
         _ browser: NetServiceBrowser,
         didNotSearch errorDict: [String: NSNumber]
     ) {
-        DispatchQueue.main.async {
-            self.statusText = "Bonjour scan inactive (using default port)"
+        Task { @MainActor [weak self] in
+            self?.onStatusChange?("Auto-scan unavailable (using port 49152)", false)
         }
     }
 
-    func netServiceDidResolveAddress(_ sender: NetService) {
+    nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
         let port = sender.port
-        if port > 0 && port <= Int(UInt16.max) {
-            let p = UInt16(port)
-            DispatchQueue.main.async {
-                self.discoveredPort = p
-                self.statusText = "Found _remotepairing._tcp on port \(p)"
-            }
+        guard port > 0, port <= Int(UInt16.max) else { return }
+        let resolved = UInt16(port)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.timeoutTask?.cancel()
+            self.onDiscoveredPort?(resolved)
+            self.onStatusChange?("Detected service on port \(resolved)", false)
         }
     }
 
-    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
-        resolvingServices.removeAll { $0 === sender }
+    nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        Task { @MainActor [weak self] in
+            self?.resolvingServices.removeAll { $0 === sender }
+        }
     }
 }

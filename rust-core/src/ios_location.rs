@@ -67,6 +67,9 @@ pub struct EngineStatus {
     pub device_ip: String,
     pub use_internal_wg: bool,
     pub rp_port: u16,
+    pub ddi_status: String,
+    pub ddi_message: String,
+    pub reconnect_attempt: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -78,11 +81,15 @@ struct SharedState {
     wg_running: bool,
     wg_port: u16,
     config: PersistedConfig,
+    ddi_status: String,
+    ddi_message: String,
+    reconnect_attempt: u32,
 }
 
 enum EngineCmd {
     Lock { lat: f64, lng: f64 },
     Reset,
+    Heartbeat,
 }
 
 enum TunnelGuard {
@@ -133,6 +140,7 @@ pub fn init_engine(data_dir: &Path) -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed to create Tokio runtime: {e}"))?;
 
+    let ddi_ready = has_cached_ddi(data_dir);
     let shared = Arc::new(Mutex::new(SharedState {
         state: "idle".to_string(),
         message: "Ready".to_string(),
@@ -141,6 +149,17 @@ pub fn init_engine(data_dir: &Path) -> Result<(), String> {
         wg_running: false,
         wg_port: DEFAULT_WG_PORT,
         config: config.clone(),
+        ddi_status: if ddi_ready {
+            "ready".to_string()
+        } else {
+            "not_downloaded".to_string()
+        },
+        ddi_message: if ddi_ready {
+            "Ready for offline & subway use".to_string()
+        } else {
+            "Not downloaded yet (~70 MB)".to_string()
+        },
+        reconnect_attempt: 0,
     }));
 
     let wg_handle: Arc<AsyncMutex<Option<WgReflectorHandle>>> = Arc::new(AsyncMutex::new(None));
@@ -350,11 +369,37 @@ impl PinLockEngine {
             .map_err(|_| "engine supervisor stopped".to_string())
     }
 
+    pub fn nudge_reconnect(&self) -> Result<(), String> {
+        self.cmd_tx
+            .send(EngineCmd::Heartbeat)
+            .map_err(|_| "engine supervisor stopped".to_string())
+    }
+
     pub fn download_ddi(&self) -> Result<(), String> {
         let dir = self.data_dir.clone();
+        let shared = self.shared.clone();
+
+        if has_cached_ddi(&dir) {
+            set_ddi_status(&shared, "ready", "Ready for offline & subway use");
+            return Ok(());
+        }
+
+        if let Ok(guard) = shared.lock() {
+            if guard.ddi_status == "downloading" {
+                return Ok(());
+            }
+        }
+
+        set_ddi_status(&shared, "downloading", "Downloading offline support (~70 MB)...");
         self.rt.spawn(async move {
-            if let Err(e) = download_ddi_if_needed(dir).await {
-                log_info(format!("DDI download error: {e}"));
+            match download_ddi_if_needed(dir).await {
+                Ok(()) => {
+                    set_ddi_status(&shared, "ready", "Ready for offline & subway use");
+                }
+                Err(e) => {
+                    log_info(format!("DDI download error: {e}"));
+                    set_ddi_status(&shared, "error", format!("Download failed: {e}"));
+                }
             }
         });
         Ok(())
@@ -378,7 +423,17 @@ impl PinLockEngine {
                 wg_running: false,
                 wg_port: DEFAULT_WG_PORT,
                 config: PersistedConfig::default(),
+                ddi_status: "not_downloaded".into(),
+                ddi_message: "Not downloaded yet".into(),
+                reconnect_attempt: 0,
             });
+
+        let has_ddi = self.has_cached_ddi();
+        let (ddi_status, ddi_message) = if has_ddi && snap.ddi_status != "ready" {
+            ("ready".to_string(), "Ready for offline & subway use".to_string())
+        } else {
+            (snap.ddi_status, snap.ddi_message)
+        };
 
         let out = EngineStatus {
             state: snap.state,
@@ -389,10 +444,13 @@ impl PinLockEngine {
             wg_port: snap.wg_port,
             has_pairing_file: self.has_pairing_file(),
             pairing_mode: self.pairing_mode().to_string(),
-            has_cached_ddi: self.has_cached_ddi(),
+            has_cached_ddi: has_ddi,
             device_ip: snap.config.device_ip,
             use_internal_wg: snap.config.use_internal_wg,
             rp_port: snap.config.rp_port,
+            ddi_status,
+            ddi_message,
+            reconnect_attempt: snap.reconnect_attempt,
         };
         serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())
     }
@@ -461,6 +519,23 @@ async fn stop_wg_inner(
     }
 }
 
+fn update_status_with_attempt(
+    shared: &Arc<Mutex<SharedState>>,
+    state: &str,
+    message: impl Into<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+    reconnect_attempt: u32,
+) {
+    if let Ok(mut s) = shared.lock() {
+        s.state = state.to_string();
+        s.message = message.into();
+        s.locked_lat = lat;
+        s.locked_lng = lng;
+        s.reconnect_attempt = reconnect_attempt;
+    }
+}
+
 fn update_status(
     shared: &Arc<Mutex<SharedState>>,
     state: &str,
@@ -468,11 +543,25 @@ fn update_status(
     lat: Option<f64>,
     lng: Option<f64>,
 ) {
+    update_status_with_attempt(shared, state, message, lat, lng, 0);
+}
+
+fn set_ddi_status(
+    shared: &Arc<Mutex<SharedState>>,
+    ddi_status: &str,
+    ddi_message: impl Into<String>,
+) {
     if let Ok(mut s) = shared.lock() {
-        s.state = state.to_string();
-        s.message = message.into();
-        s.locked_lat = lat;
-        s.locked_lng = lng;
+        s.ddi_status = ddi_status.to_string();
+        s.ddi_message = ddi_message.into();
+    }
+}
+
+pub fn reconnect_backoff_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 1,
+        2 => 2,
+        _ => 3,
     }
 }
 
@@ -491,9 +580,11 @@ async fn supervisor_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCmd>,
 ) {
     let mut target: Option<(f64, f64)> = None;
+    let mut consecutive_failures: u32 = 0;
 
     loop {
         if target.is_none() {
+            consecutive_failures = 0;
             match cmd_rx.recv().await {
                 Some(EngineCmd::Lock { lat, lng }) => {
                     target = Some((lat, lng));
@@ -502,6 +593,9 @@ async fn supervisor_loop(
                     let cfg = current_config(&shared);
                     let _ = one_shot_clear(data_dir.clone(), cfg).await;
                     update_status(&shared, "idle", "Location reset to real GPS", None, None);
+                }
+                Some(EngineCmd::Heartbeat) => {
+                    // Nothing locked; ignore keepalive nudge while idle.
                 }
                 None => break,
             }
@@ -512,71 +606,130 @@ async fn supervisor_loop(
             match cmd {
                 EngineCmd::Lock { lat, lng } => target = Some((lat, lng)),
                 EngineCmd::Reset => target = None,
+                EngineCmd::Heartbeat => {}
             }
         }
 
         let Some((lat, lng)) = target else {
+            consecutive_failures = 0;
+            let cfg = current_config(&shared);
+            let _ = timeout(Duration::from_secs(3), one_shot_clear(data_dir.clone(), cfg)).await;
             update_status(&shared, "idle", "Location reset to real GPS", None, None);
             continue;
         };
 
         let cfg = current_config(&shared);
         if cfg.use_internal_wg {
-            update_status(
+            let state_name = if consecutive_failures > 0 {
+                "reconnecting"
+            } else {
+                "starting_vpn"
+            };
+            update_status_with_attempt(
                 &shared,
-                "starting_vpn",
-                "Starting local WireGuard listener...",
+                state_name,
+                if consecutive_failures > 0 {
+                    format!("Reconnecting tunnel (attempt {consecutive_failures})...")
+                } else {
+                    "Starting local WireGuard listener...".to_string()
+                },
                 Some(lat),
                 Some(lng),
+                consecutive_failures,
             );
             if let Err(e) = start_wg_inner(wg_keys.clone(), wg_handle.clone(), shared.clone()).await {
                 log_info(format!("WireGuard error: {e}"));
-                update_status(
-                    &shared,
-                    "error",
-                    format!("WireGuard error: {e}"),
-                    Some(lat),
-                    Some(lng),
-                );
-                target = wait_or_cancel(Duration::from_secs(3), &mut cmd_rx, target).await;
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let delay = reconnect_backoff_secs(consecutive_failures);
+                if consecutive_failures <= 3 {
+                    update_status_with_attempt(
+                        &shared,
+                        "reconnecting",
+                        format!("Reconnecting tunnel (attempt {consecutive_failures})..."),
+                        Some(lat),
+                        Some(lng),
+                        consecutive_failures,
+                    );
+                } else {
+                    update_status_with_attempt(
+                        &shared,
+                        "error",
+                        format!("WireGuard error: {e}"),
+                        Some(lat),
+                        Some(lng),
+                        consecutive_failures,
+                    );
+                }
+                target = wait_or_cancel(Duration::from_secs(delay), &mut cmd_rx, target).await;
                 continue;
             }
         }
 
         match run_location_session(
             data_dir.clone(),
-            cfg,
+            cfg.clone(),
             shared.clone(),
             (lat, lng),
+            consecutive_failures,
             &mut cmd_rx,
         )
         .await
         {
             SessionOutcome::ResetRequested => {
                 target = None;
+                consecutive_failures = 0;
                 update_status(&shared, "idle", "Location reset to real GPS", None, None);
             }
             SessionOutcome::ChannelClosed => break,
-            SessionOutcome::Disconnected { err, latest_target } => {
+            SessionOutcome::Disconnected {
+                err,
+                latest_target,
+                was_locked,
+            } => {
                 target = latest_target;
                 log_info(format!("Session disconnected: {err}"));
                 if target.is_some() {
-                    let hint = if err.contains("Timed out")
-                        || err.contains("refused")
-                        || err.contains("10.7.0.1")
-                    {
-                        format!("{err} — ensure WireGuard is ON")
+                    consecutive_failures = if was_locked {
+                        1
                     } else {
-                        err
+                        consecutive_failures.saturating_add(1)
                     };
-                    update_status(
-                        &shared,
-                        "error",
-                        hint,
-                        target.map(|t| t.0),
-                        target.map(|t| t.1),
-                    );
-                    target = wait_or_cancel(Duration::from_secs(3), &mut cmd_rx, target).await;
+                    let delay = reconnect_backoff_secs(consecutive_failures);
+
+                    if consecutive_failures <= 3 {
+                        update_status_with_attempt(
+                            &shared,
+                            "reconnecting",
+                            format!("Reconnecting tunnel (attempt {consecutive_failures})..."),
+                            target.map(|t| t.0),
+                            target.map(|t| t.1),
+                            consecutive_failures,
+                        );
+                    } else {
+                        let hint = if err.contains("Timed out")
+                            || err.contains("refused")
+                            || err.contains("10.7.0.1")
+                        {
+                            format!("{err} — ensure WireGuard is ON")
+                        } else {
+                            err
+                        };
+                        update_status_with_attempt(
+                            &shared,
+                            "error",
+                            hint,
+                            target.map(|t| t.0),
+                            target.map(|t| t.1),
+                            consecutive_failures,
+                        );
+                    }
+                    target = wait_or_cancel(Duration::from_secs(delay), &mut cmd_rx, target).await;
+                    if target.is_none() {
+                        consecutive_failures = 0;
+                        let _ = timeout(Duration::from_secs(3), one_shot_clear(data_dir.clone(), cfg))
+                            .await;
+                        update_status(&shared, "idle", "Location reset to real GPS", None, None);
+                    }
                 }
             }
         }
@@ -588,6 +741,7 @@ enum SessionOutcome {
     Disconnected {
         err: String,
         latest_target: Option<(f64, f64)>,
+        was_locked: bool,
     },
     ChannelClosed,
 }
@@ -606,6 +760,10 @@ async fn wait_or_cancel(
                 match cmd {
                     Some(EngineCmd::Lock { lat, lng }) => {
                         target = Some((lat, lng));
+                    }
+                    Some(EngineCmd::Heartbeat) => {
+                        // Cut backoff short on network change or foreground return.
+                        return target;
                     }
                     Some(EngineCmd::Reset) | None => {
                         return None;
@@ -760,16 +918,23 @@ async fn connect_location_client(
     shared: Arc<Mutex<SharedState>>,
     lat: f64,
     lng: f64,
+    attempt: u32,
 ) -> Result<(TunnelGuard, RemoteServerClient<Box<dyn ReadWrite + 'static>>), String> {
     let use_rp = data_dir.join(RP_PAIRING_FILENAME).exists();
+    let connecting_state = if attempt > 0 { "reconnecting" } else { "connecting" };
 
     if use_rp {
-        update_status(
+        update_status_with_attempt(
             &shared,
-            "connecting",
-            format!("Opening Remote Pairing tunnel ({}:{})...", cfg.device_ip, cfg.rp_port),
+            connecting_state,
+            if attempt > 0 {
+                format!("Reconnecting tunnel (attempt {attempt})...")
+            } else {
+                format!("Opening Remote Pairing tunnel ({}:{})...", cfg.device_ip, cfg.rp_port)
+            },
             Some(lat),
             Some(lng),
+            attempt,
         );
         let (mut guard, mut handshake) = open_remote_pairing_rsd(&data_dir, &cfg).await?;
 
@@ -790,6 +955,9 @@ async fn connect_location_client(
                 data_dir.clone(),
             )
             .await?;
+            if has_cached_ddi(&data_dir) {
+                set_ddi_status(&shared, "ready", "Ready for offline & subway use");
+            }
 
             drop(guard);
             update_status(
@@ -945,6 +1113,7 @@ async fn run_location_session(
     cfg: PersistedConfig,
     shared: Arc<Mutex<SharedState>>,
     initial_target: (f64, f64),
+    attempt: u32,
     cmd_rx: &mut mpsc::UnboundedReceiver<EngineCmd>,
 ) -> SessionOutcome {
     let (mut cur_lat, mut cur_lng) = initial_target;
@@ -955,6 +1124,7 @@ async fn run_location_session(
         shared.clone(),
         cur_lat,
         cur_lng,
+        attempt,
     )
     .await
     {
@@ -963,6 +1133,7 @@ async fn run_location_session(
             return SessionOutcome::Disconnected {
                 err,
                 latest_target: Some((cur_lat, cur_lng)),
+                was_locked: false,
             }
         }
     };
@@ -978,12 +1149,14 @@ async fn run_location_session(
             return SessionOutcome::Disconnected {
                 err: format!("LocationSimulation open failed: {e:?}"),
                 latest_target: Some((cur_lat, cur_lng)),
+                was_locked: false,
             }
         }
         Err(_) => {
             return SessionOutcome::Disconnected {
                 err: "Timed out opening LocationSimulation channel".into(),
                 latest_target: Some((cur_lat, cur_lng)),
+                was_locked: false,
             }
         }
     };
@@ -991,69 +1164,101 @@ async fn run_location_session(
     match timeout(Duration::from_secs(8), loc_sim.set(cur_lat, cur_lng)).await {
         Ok(Ok(())) => {
             log_info(format!("Location locked at ({cur_lat:.6}, {cur_lng:.6})"));
-            update_status(
+            update_status_with_attempt(
                 &shared,
                 "locked",
                 format!("Locked at {cur_lat:.5}, {cur_lng:.5}"),
                 Some(cur_lat),
                 Some(cur_lng),
+                0,
             );
         }
         Ok(Err(e)) => {
             return SessionOutcome::Disconnected {
                 err: format!("Failed setting location: {e:?}"),
                 latest_target: Some((cur_lat, cur_lng)),
+                was_locked: false,
             }
         }
         Err(_) => {
             return SessionOutcome::Disconnected {
                 err: "Timed out setting location".into(),
                 latest_target: Some((cur_lat, cur_lng)),
+                was_locked: false,
             }
         }
     }
 
-    let mut keepalive = interval(Duration::from_secs(45));
+    let mut keepalive = interval(Duration::from_secs(10));
     keepalive.tick().await;
 
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
-                match timeout(Duration::from_secs(6), loc_sim.set(cur_lat, cur_lng)).await {
+                match timeout(Duration::from_secs(5), loc_sim.set(cur_lat, cur_lng)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return SessionOutcome::Disconnected {
                         err: format!("Keepalive failed: {e:?}"),
                         latest_target: Some((cur_lat, cur_lng)),
+                        was_locked: true,
                     },
                     Err(_) => return SessionOutcome::Disconnected {
                         err: "Keepalive timed out".into(),
                         latest_target: Some((cur_lat, cur_lng)),
+                        was_locked: true,
                     },
                 }
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
+                    Some(EngineCmd::Heartbeat) => {
+                        match timeout(Duration::from_secs(4), loc_sim.set(cur_lat, cur_lng)).await {
+                            Ok(Ok(())) => {
+                                update_status_with_attempt(
+                                    &shared,
+                                    "locked",
+                                    format!("Locked at {cur_lat:.5}, {cur_lng:.5}"),
+                                    Some(cur_lat),
+                                    Some(cur_lng),
+                                    0,
+                                );
+                            }
+                            Ok(Err(e)) => return SessionOutcome::Disconnected {
+                                err: format!("Tunnel health check failed: {e:?}"),
+                                latest_target: Some((cur_lat, cur_lng)),
+                                was_locked: true,
+                            },
+                            Err(_) => return SessionOutcome::Disconnected {
+                                err: "Tunnel health check timed out".into(),
+                                latest_target: Some((cur_lat, cur_lng)),
+                                was_locked: true,
+                            },
+                        }
+                    }
                     Some(EngineCmd::Lock { lat, lng }) => {
                         cur_lat = lat;
                         cur_lng = lng;
                         match timeout(Duration::from_secs(6), loc_sim.set(lat, lng)).await {
                             Ok(Ok(())) => {
                                 log_info(format!("Moved locked location to ({lat:.6}, {lng:.6})"));
-                                update_status(
+                                update_status_with_attempt(
                                     &shared,
                                     "locked",
                                     format!("Locked at {lat:.5}, {lng:.5}"),
                                     Some(lat),
                                     Some(lng),
+                                    0,
                                 );
                             }
                             Ok(Err(e)) => return SessionOutcome::Disconnected {
                                 err: format!("Move location failed: {e:?}"),
                                 latest_target: Some((lat, lng)),
+                                was_locked: true,
                             },
                             Err(_) => return SessionOutcome::Disconnected {
                                 err: "Timed out updating location".into(),
                                 latest_target: Some((lat, lng)),
+                                was_locked: true,
                             },
                         }
                     }
@@ -1113,4 +1318,44 @@ fn save_config(data_dir: &Path, cfg: &PersistedConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("failed serializing config: {e}"))?;
     std::fs::write(path, json).map_err(|e| format!("failed writing config: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_progression() {
+        assert_eq!(reconnect_backoff_secs(0), 1);
+        assert_eq!(reconnect_backoff_secs(1), 1);
+        assert_eq!(reconnect_backoff_secs(2), 2);
+        assert_eq!(reconnect_backoff_secs(3), 3);
+        assert_eq!(reconnect_backoff_secs(10), 3);
+    }
+
+    #[test]
+    fn engine_status_json_contains_offline_and_reconnect_fields() {
+        let status = EngineStatus {
+            state: "reconnecting".to_string(),
+            message: "Reconnecting tunnel (attempt 2)...".to_string(),
+            locked_lat: Some(40.876829),
+            locked_lng: Some(-73.890622),
+            wg_running: true,
+            wg_port: 51820,
+            has_pairing_file: true,
+            pairing_mode: "remote_pairing".to_string(),
+            has_cached_ddi: true,
+            device_ip: "10.7.0.1".to_string(),
+            use_internal_wg: true,
+            rp_port: 49152,
+            ddi_status: "ready".to_string(),
+            ddi_message: "Ready for offline & subway use".to_string(),
+            reconnect_attempt: 2,
+        };
+        let encoded = serde_json::to_string(&status).expect("serialize EngineStatus");
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).expect("parse JSON");
+        assert_eq!(parsed["ddi_status"], "ready");
+        assert_eq!(parsed["ddi_message"], "Ready for offline & subway use");
+        assert_eq!(parsed["reconnect_attempt"], 2);
+    }
 }

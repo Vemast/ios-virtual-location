@@ -34,5 +34,6 @@ targets:
       - sdk: CoreLocation.framework
       - sdk: AVFoundation.framework
       - sdk: MapKit.framework
+      - sdk: Network.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework

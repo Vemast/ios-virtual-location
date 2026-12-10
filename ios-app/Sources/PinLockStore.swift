@@ -1,61 +1,44 @@
-import Combine
 import CoreLocation
 import Foundation
-
-struct EngineStatusPayload: Codable, Equatable {
-    var state: String
-    var message: String
-    var locked_lat: Double?
-    var locked_lng: Double?
-    var wg_running: Bool
-    var wg_port: UInt16
-    var has_pairing_file: Bool
-    var pairing_mode: String
-    var has_cached_ddi: Bool
-    var device_ip: String
-    var use_internal_wg: Bool
-    var rp_port: UInt16
-
-    static let empty = EngineStatusPayload(
-        state: "idle",
-        message: "Ready",
-        locked_lat: nil,
-        locked_lng: nil,
-        wg_running: false,
-        wg_port: 51820,
-        has_pairing_file: false,
-        pairing_mode: "none",
-        has_cached_ddi: false,
-        device_ip: "10.7.0.1",
-        use_internal_wg: true,
-        rp_port: 49152
-    )
-}
-
-struct SavedLocation: Identifiable, Codable, Equatable {
-    var id: UUID
-    var name: String
-    var latitude: Double
-    var longitude: Double
-}
+import MapKit
+import Observation
+import UIKit
 
 @MainActor
-final class PinLockStore: ObservableObject {
-    @Published var status: EngineStatusPayload = .empty
-    @Published var logs: [String] = []
-    @Published var favorites: [SavedLocation] = []
-    @Published var liveCoordinate: CLLocationCoordinate2D?
-    @Published var locationAuthStatus: CLAuthorizationStatus = .notDetermined
-    @Published var alertMessage: String?
+@Observable
+final class PinLockStore {
+    var status: EngineStatusPayload = .empty
+    var logs: [String] = []
+    var favorites: [SavedLocation] = []
+    var liveCoordinate: CLLocationCoordinate2D?
+    var locationAuthStatus: CLAuthorizationStatus = .notDetermined
 
-    let keepAlive = BackgroundKeepAlive()
-    let bonjour = BonjourDiscovery()
+    var isOnline = true
+    var networkLabel = "Online"
+    var bonjourStatusText = "Checking local service…"
+    var isScanningBonjour = false
 
-    private let favoritesKey = "pinlock.savedLocations.v1"
-    private var pollTask: Task<Void, Never>?
-    private var cancellables: Set<AnyCancellable> = []
+    var selectedPlaceName: String?
+    var activeToast: ToastMessage?
+    var hasSeenOnboarding: Bool
+
+    var successHaptic = 0
+    var warningHaptic = 0
+    var errorHaptic = 0
+    var selectionHaptic = 0
+
+    @ObservationIgnored let keepAlive = BackgroundKeepAlive()
+    @ObservationIgnored let bonjour = BonjourDiscovery()
+    @ObservationIgnored private let networkMonitor = NetworkMonitor()
+
+    @ObservationIgnored private let favoritesKey = "pinlock.savedLocations.v1"
+    @ObservationIgnored private let onboardingKey = "pinlock.hasSeenOnboarding.v1"
+    @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var geocodeTask: Task<Void, Never>?
 
     init() {
+        hasSeenOnboarding = UserDefaults.standard.bool(forKey: onboardingKey)
+
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dataDir = docsURL.appendingPathComponent("PinLockData", isDirectory: true)
@@ -64,58 +47,191 @@ final class PinLockStore: ObservableObject {
         }
 
         loadFavorites()
-        bindKeepAlive()
+        wireCallbacks()
         keepAlive.requestLocationPermission()
         bonjour.start()
+        networkMonitor.start()
         refreshNow()
-        startPolling()
     }
 
-    deinit {
-        pollTask?.cancel()
+    var isLocked: Bool {
+        status.state == "locked"
     }
 
-    private func bindKeepAlive() {
-        keepAlive.$liveCoordinate
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] coord in
-                self?.liveCoordinate = coord
-            }
-            .store(in: &cancellables)
-
-        keepAlive.$authStatus
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] auth in
-                self?.locationAuthStatus = auth
-            }
-            .store(in: &cancellables)
-
-        bonjour.$discoveredPort
-            .compactMap { $0 }
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] port in
-                self?.setRpPort(port)
-            }
-            .store(in: &cancellables)
+    var isBusy: Bool {
+        switch status.state {
+        case "starting_vpn", "connecting", "mounting_ddi", "reconnecting", "pairing":
+            return true
+        default:
+            return false
+        }
     }
 
-    private func startPolling() {
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                self?.refreshNow()
+    var isLockActive: Bool {
+        status.state != "idle" && status.state != "pairing"
+    }
+
+    var isReadyToLock: Bool {
+        status.pairing_mode == "remote_pairing"
+    }
+
+    var needsSetupAttention: Bool {
+        !isReadyToLock || locationAuthStatus == .denied || locationAuthStatus == .restricted
+    }
+
+    var friendlyStatusTitle: String {
+        switch status.state {
+        case "locked":
+            return "Location Locked"
+        case "starting_vpn":
+            return "Starting Tunnel…"
+        case "connecting":
+            return "Connecting…"
+        case "mounting_ddi":
+            return "Preparing Offline Mode…"
+        case "reconnecting":
+            return "Reconnecting…"
+        case "pairing":
+            return "Pairing iPhone…"
+        case "error":
+            return "Needs Attention"
+        default:
+            return "Real GPS"
+        }
+    }
+
+    var friendlyStatusSubtitle: String {
+        switch status.state {
+        case "locked":
+            if !isOnline {
+                return "Pinned · Working offline in subway"
+            }
+            if let live = liveCoordinate {
+                return String(format: "Active · %.4f, %.4f", live.latitude, live.longitude)
+            }
+            return "Active · Stays locked until Reset"
+        case "starting_vpn":
+            return "Waking local WireGuard tunnel…"
+        case "connecting":
+            return "Connecting on-device loopback…"
+        case "mounting_ddi":
+            return "One-time setup for this boot (~10s)…"
+        case "reconnecting":
+            let suffix = status.reconnect_attempt > 1 ? " (try \(status.reconnect_attempt))" : ""
+            return "Restoring pin automatically\(suffix)…"
+        case "pairing":
+            return "Check iOS prompt and tap Allow"
+        case "error":
+            return friendlyErrorAdvice
+        default:
+            if !status.has_pairing_file {
+                return "Tap Setup to add pairing file"
+            }
+            if status.pairing_mode == "legacy_lockdown" {
+                return "Tap Setup to import .rppairing file"
+            }
+            return "Tap anywhere on the map to choose"
+        }
+    }
+
+    var friendlyErrorAdvice: String {
+        let raw = status.message.lowercased()
+        if raw.contains("timed out") || raw.contains("refused") || raw.contains("10.7.0.1") || raw.contains("cannot connect") {
+            return "Open the WireGuard app and make sure PinLock is switched ON."
+        }
+        if raw.contains("validate") || raw.contains("pair") || raw.contains("brokenpipe") {
+            return "Pairing check failed — open Settings and re-import PinLock.rppairing."
+        }
+        if raw.contains("download") || raw.contains("ddi") {
+            return "Couldn't download offline support — check internet and retry."
+        }
+        if raw.contains("wireguard") {
+            return "Local WireGuard listener could not start. Check Settings."
+        }
+        return "Could not connect — ensure WireGuard is ON, then tap Retry."
+    }
+
+    func markOnboardingSeen() {
+        hasSeenOnboarding = true
+        UserDefaults.standard.set(true, forKey: onboardingKey)
+    }
+
+    func showToast(
+        _ title: String,
+        subtitle: String? = nil,
+        icon: String,
+        style: ToastMessage.Style
+    ) {
+        toastDismissTask?.cancel()
+        let toast = ToastMessage(icon: icon, title: title, subtitle: subtitle, style: style)
+        activeToast = toast
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            if self?.activeToast?.id == toast.id {
+                self?.activeToast = nil
             }
         }
     }
 
+    func dismissToast() {
+        toastDismissTask?.cancel()
+        activeToast = nil
+    }
+
+    func runPollingLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { break }
+            refreshNow()
+        }
+    }
+
+    func handleSceneActive() {
+        keepAlive.requestLocationPermission()
+        if isLockActive {
+            _ = pinlock_nudge_reconnect()
+        }
+        refreshNow()
+    }
+
     func refreshNow() {
+        let prevState = status.state
+        let prevDdi = status.ddi_status
+
         let statusJson = takeRustString(pinlock_get_status_json())
         if let data = statusJson.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(EngineStatusPayload.self, from: data)
         {
             status = decoded
-            let activeStates: Set<String> = ["starting_vpn", "connecting", "mounting_ddi", "locked"]
-            keepAlive.setKeepAliveActive(activeStates.contains(decoded.state))
+            let keepAliveStates: Set<String> = [
+                "starting_vpn", "connecting", "mounting_ddi", "reconnecting", "locked", "error"
+            ]
+            keepAlive.setKeepAliveActive(keepAliveStates.contains(decoded.state))
+
+            if prevState != "locked" && decoded.state == "locked" {
+                successHaptic += 1
+                let label = selectedPlaceName ?? String(
+                    format: "%.4f, %.4f",
+                    decoded.locked_lat ?? 0,
+                    decoded.locked_lng ?? 0
+                )
+                showToast("Location Locked", subtitle: label, icon: "lock.fill", style: .success)
+            } else if prevState != "error" && decoded.state == "error" {
+                errorHaptic += 1
+                showToast("Connection Needs Attention", subtitle: friendlyErrorAdvice, icon: "exclamationmark.triangle.fill", style: .error)
+            } else if prevState == "pairing" && decoded.state == "idle" && decoded.pairing_mode == "remote_pairing" {
+                successHaptic += 1
+                showToast("iPhone Paired", subtitle: "Ready to lock locations", icon: "checkmark.seal.fill", style: .success)
+            }
+
+            if prevDdi == "downloading" && decoded.ddi_status == "ready" {
+                successHaptic += 1
+                showToast("Offline Mode Ready", subtitle: "Subway & offline locks enabled", icon: "checkmark.circle.fill", style: .success)
+            } else if prevDdi == "downloading" && decoded.ddi_status == "error" {
+                errorHaptic += 1
+                showToast("Offline Download Failed", subtitle: "Check Wi-Fi/cellular and try again", icon: "xmark.circle.fill", style: .error)
+            }
         }
 
         let logsJson = takeRustString(pinlock_get_logs_json())
@@ -123,6 +239,61 @@ final class PinLockStore: ObservableObject {
            let decodedLogs = try? JSONDecoder().decode([String].self, from: data)
         {
             logs = decodedLogs
+        }
+    }
+
+    func resolvePlaceName(for coord: CLLocationCoordinate2D, knownName: String? = nil) {
+        geocodeTask?.cancel()
+        if let knownName, !knownName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selectedPlaceName = knownName
+            return
+        }
+        selectedPlaceName = nil
+        guard isOnline else { return }
+
+        geocodeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let location = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+            let name: String?
+
+            if #available(iOS 26, *) {
+                if let request = MKReverseGeocodingRequest(location: location),
+                   let items = try? await request.mapItems,
+                   let first = items.first
+                {
+                    name = first.name ?? first.address?.fullAddress
+                } else {
+                    name = nil
+                }
+            } else {
+                let geocoder = CLGeocoder()
+                if let placemarks = try? await geocoder.reverseGeocodeLocation(location),
+                   let first = placemarks.first
+                {
+                    let parts = [first.name, first.locality].compactMap { $0 }.filter { !$0.isEmpty }
+                    name = parts.isEmpty ? nil : parts.joined(separator: ", ")
+                } else {
+                    name = nil
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            self?.selectedPlaceName = name
+        }
+    }
+
+    func isCoordinateAlreadyLocked(_ coord: CLLocationCoordinate2D) -> Bool {
+        guard status.state == "locked",
+              let lat = status.locked_lat,
+              let lng = status.locked_lng
+        else { return false }
+        return abs(coord.latitude - lat) < 0.0001 && abs(coord.longitude - lng) < 0.0001
+    }
+
+    func isCoordinateSaved(_ coord: CLLocationCoordinate2D) -> Bool {
+        favorites.contains {
+            abs($0.latitude - coord.latitude) < 0.0002 && abs($0.longitude - coord.longitude) < 0.0002
         }
     }
 
@@ -137,24 +308,47 @@ final class PinLockStore: ObservableObject {
                 guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 return pinlock_save_pairing_file(base, data.count)
             }
-            if rc != 0 {
-                alertMessage = "That file is not a valid Remote Pairing (.rppairing) or Lockdown pairing plist."
-            }
             refreshNow()
+            if rc == 0 {
+                successHaptic += 1
+                if status.pairing_mode == "remote_pairing" {
+                    showToast("Pairing File Imported", subtitle: "Remote Pairing ready", icon: "checkmark.seal.fill", style: .success)
+                } else {
+                    showToast("Legacy File Imported", subtitle: "iOS 26/27 works best with .rppairing", icon: "exclamationmark.triangle.fill", style: .warning)
+                }
+            } else {
+                errorHaptic += 1
+                showToast("Invalid Pairing File", subtitle: "Choose the PinLock.rppairing file", icon: "xmark.circle.fill", style: .error)
+            }
         } catch {
-            alertMessage = "Could not read pairing file: \(error.localizedDescription)"
+            errorHaptic += 1
+            showToast("Could Not Read File", subtitle: error.localizedDescription, icon: "xmark.circle.fill", style: .error)
         }
     }
 
     func lockLocation(_ coord: CLLocationCoordinate2D) {
         if !status.has_pairing_file {
-            alertMessage = "Import your .mobiledevicepairing file in Setup before locking a location."
+            warningHaptic += 1
+            showToast("Setup Required", subtitle: "Import PinLock.rppairing in Setup first", icon: "exclamationmark.circle.fill", style: .warning)
             return
         }
+        if isCoordinateAlreadyLocked(coord) {
+            selectionHaptic += 1
+            showToast("Already Locked Here", subtitle: "GPS is already pinned to this spot", icon: "lock.fill", style: .success)
+            return
+        }
+
+        let wasLocked = isLocked
+        selectionHaptic += 1
         keepAlive.requestLocationPermission()
         let rc = pinlock_lock_location(coord.latitude, coord.longitude)
         if rc != 0 {
-            alertMessage = "Could not start location lock. Check Setup and Logs."
+            errorHaptic += 1
+            showToast("Could Not Start Lock", subtitle: "Open Settings to verify setup", icon: "xmark.circle.fill", style: .error)
+        } else if !wasLocked {
+            showToast("Locking Location…", subtitle: "Connecting through WireGuard tunnel", icon: "lock.rotation", style: .info)
+        } else {
+            showToast("Pin Moved", subtitle: selectedPlaceName ?? String(format: "%.4f, %.4f", coord.latitude, coord.longitude), icon: "mappin.and.ellipse", style: .info)
         }
         refreshNow()
     }
@@ -162,11 +356,26 @@ final class PinLockStore: ObservableObject {
     func resetLocation() {
         _ = pinlock_reset_location()
         keepAlive.setKeepAliveActive(false)
+        warningHaptic += 1
+        showToast("Back to Real GPS", subtitle: "Location simulation cleared", icon: "location.fill", style: .info)
         refreshNow()
     }
 
     func downloadDdi() {
+        if status.has_cached_ddi {
+            successHaptic += 1
+            showToast("Offline Mode Ready", subtitle: "Already downloaded and cached", icon: "checkmark.circle.fill", style: .success)
+            refreshNow()
+            return
+        }
+        if !isOnline {
+            warningHaptic += 1
+            showToast("Internet Required", subtitle: "Connect to Wi-Fi or cellular once to download", icon: "wifi.slash", style: .warning)
+            return
+        }
+        selectionHaptic += 1
         _ = pinlock_download_ddi()
+        showToast("Downloading Offline Support…", subtitle: "About 70 MB — stay connected", icon: "icloud.and.arrow.down", style: .info)
         refreshNow()
     }
 
@@ -174,36 +383,79 @@ final class PinLockStore: ObservableObject {
         let rc = deviceIP.withCString { cstr in
             pinlock_set_config(cstr, useInternalWG ? 1 : 0)
         }
-        if rc != 0 {
-            alertMessage = "Invalid IP address or failed to update tunnel settings."
-        }
         refreshNow()
+        if rc == 0 {
+            successHaptic += 1
+            showToast("Tunnel Setting Saved", subtitle: useInternalWG ? "Built-in WireGuard mode" : "External VPN (\(deviceIP))", icon: "checkmark.circle.fill", style: .success)
+        } else {
+            errorHaptic += 1
+            showToast("Invalid IP Address", subtitle: "Check the address and try again", icon: "xmark.circle.fill", style: .error)
+        }
     }
 
-    func setRpPort(_ port: UInt16) {
+    func setRpPort(_ port: UInt16, silent: Bool = false) {
         guard port > 0 else { return }
         _ = pinlock_set_rp_port(port)
         refreshNow()
+        if !silent {
+            successHaptic += 1
+            showToast("Port Updated", subtitle: "Remote Pairing port set to \(port)", icon: "checkmark.circle.fill", style: .success)
+        }
     }
 
     func pairOnDevice() {
+        selectionHaptic += 1
         let rc = pinlock_pair_on_device()
-        if rc != 0 {
-            alertMessage = "Could not start on-device Remote Pairing."
-        }
         refreshNow()
+        if rc == 0 {
+            showToast("Pairing Started…", subtitle: "Tap Allow if iOS asks permission", icon: "link.badge.plus", style: .info)
+        } else {
+            errorHaptic += 1
+            showToast("Could Not Start Pairing", subtitle: "Make sure WireGuard is turned ON", icon: "xmark.circle.fill", style: .error)
+        }
     }
 
     func toggleWgListener(_ start: Bool) {
         let rc = start ? pinlock_start_wg() : pinlock_stop_wg()
-        if rc != 0 {
-            alertMessage = "Failed to \(start ? "start" : "stop") local WireGuard listener."
-        }
         refreshNow()
+        if rc == 0 {
+            selectionHaptic += 1
+            showToast(start ? "Local Server Started" : "Local Server Stopped", subtitle: start ? "Listening on port \(status.wg_port)" : nil, icon: start ? "play.circle.fill" : "stop.circle.fill", style: .info)
+        } else {
+            errorHaptic += 1
+            showToast("Listener Error", subtitle: "Could not \(start ? "start" : "stop") local WireGuard", icon: "xmark.circle.fill", style: .error)
+        }
+    }
+
+    func rescanBonjour() {
+        selectionHaptic += 1
+        bonjour.start()
+        showToast("Scanning…", subtitle: "Looking for iOS Remote Pairing port", icon: "antenna.radiowaves.left.and.right", style: .info)
     }
 
     func wgConfigText() -> String {
         takeRustString(pinlock_get_wg_config())
+    }
+
+    func copyWgConfig() {
+        let conf = wgConfigText()
+        guard !conf.isEmpty else { return }
+        UIPasteboard.general.string = conf
+        successHaptic += 1
+        showToast("WireGuard Config Copied", subtitle: "Paste or create tunnel in WireGuard", icon: "doc.on.doc.fill", style: .success)
+    }
+
+    func copyCoordinates(_ coord: CLLocationCoordinate2D) {
+        let formatted = String(format: "%.6f, %.6f", coord.latitude, coord.longitude)
+        UIPasteboard.general.string = formatted
+        selectionHaptic += 1
+        showToast("Coordinates Copied", subtitle: formatted, icon: "doc.on.doc.fill", style: .success)
+    }
+
+    func copyDiagnosticLogs() {
+        UIPasteboard.general.string = logs.joined(separator: "\n")
+        successHaptic += 1
+        showToast("Diagnostic Logs Copied", subtitle: "\(logs.count) log lines copied", icon: "doc.on.doc.fill", style: .success)
     }
 
     func exportWgConfigURL() -> URL? {
@@ -220,22 +472,57 @@ final class PinLockStore: ObservableObject {
 
     func addFavorite(name: String, coordinate: CLLocationCoordinate2D) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let label = trimmed.isEmpty
-            ? String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
-            : trimmed
+        let fallback = selectedPlaceName ?? String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
+        let label = trimmed.isEmpty ? fallback : trimmed
+        let subtitle = String(format: "%.5f, %.5f", coordinate.latitude, coordinate.longitude)
+
         let item = SavedLocation(
             id: UUID(),
             name: label,
+            subtitle: subtitle,
             latitude: coordinate.latitude,
             longitude: coordinate.longitude
         )
         favorites.insert(item, at: 0)
         saveFavorites()
+        successHaptic += 1
+        showToast("Saved to Places", subtitle: label, icon: "star.fill", style: .success)
     }
 
     func removeFavorites(at offsets: IndexSet) {
         favorites.remove(atOffsets: offsets)
         saveFavorites()
+        selectionHaptic += 1
+        showToast("Removed Saved Place", icon: "trash", style: .info)
+    }
+
+    private func wireCallbacks() {
+        keepAlive.onCoordinateUpdate = { [weak self] coord in
+            self?.liveCoordinate = coord
+        }
+        keepAlive.onAuthorizationChange = { [weak self] auth in
+            self?.locationAuthStatus = auth
+        }
+        locationAuthStatus = keepAlive.authorizationStatus
+
+        bonjour.onDiscoveredPort = { [weak self] port in
+            self?.setRpPort(port, silent: true)
+        }
+        bonjour.onStatusChange = { [weak self] text, scanning in
+            self?.bonjourStatusText = text
+            self?.isScanningBonjour = scanning
+        }
+
+        networkMonitor.onPathChanged = { [weak self] online, label, isInitial in
+            guard let self else { return }
+            self.isOnline = online
+            self.networkLabel = label
+            guard !isInitial else { return }
+            if self.isLockActive {
+                _ = pinlock_nudge_reconnect()
+                self.refreshNow()
+            }
+        }
     }
 
     private func loadFavorites() {

@@ -3,7 +3,8 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
-    @EnvironmentObject private var store: PinLockStore
+    @Environment(PinLockStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var cameraPosition: MapCameraPosition = .region(
         MKCoordinateRegion(
@@ -16,420 +17,326 @@ struct ContentView: View {
     @State private var searchQuery = ""
     @State private var searchResults: [MKMapItem] = []
     @State private var isSearching = false
+    @State private var hasSearchedWithNoResults = false
 
-    @State private var showSetup = false
-    @State private var showFavorites = false
-    @State private var showCoordSheet = false
-    @State private var showSaveFavAlert = false
-    @State private var newFavName = ""
-    @State private var manualLatText = ""
-    @State private var manualLngText = ""
+    @State private var activeSheet: ActiveSheet?
+    @State private var showSaveFavoriteAlert = false
+    @State private var newFavoriteName = ""
 
-    private var isLockActive: Bool {
-        store.status.state != "idle"
+    private var lockedCoordinate: CLLocationCoordinate2D? {
+        guard store.isLocked,
+              let lat = store.status.locked_lat,
+              let lng = store.status.locked_lng
+        else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lng)
+    }
+
+    private var showSeparateSelectedPin: Bool {
+        !store.isCoordinateAlreadyLocked(selectedCoord)
     }
 
     var body: some View {
         ZStack {
-            MapReader { proxy in
-                Map(position: $cameraPosition) {
-                    UserAnnotation()
+            mapLayer
 
-                    Annotation("Target", coordinate: selectedCoord) {
-                        VStack(spacing: 2) {
-                            Image(systemName: store.status.state == "locked" ? "lock.fill" : "mappin.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(.white)
-                                .padding(8)
-                                .background(store.status.state == "locked" ? Color.green : Color.red)
-                                .clipShape(Circle())
-                                .shadow(radius: 4)
-                        }
-                    }
-                }
-                .mapStyle(.standard(elevation: .realistic))
-                .onTapGesture { screenPoint in
-                    if let coord = proxy.convert(screenPoint, from: .local) {
-                        selectedCoord = coord
-                        searchResults = []
-                    }
-                }
-            }
-            .ignoresSafeArea()
-
-            VStack(spacing: 10) {
+            VStack(spacing: PinLockDesign.Spacing.xSmall) {
                 topBar
-                searchBar
-                if !searchResults.isEmpty {
-                    searchResultsList
+
+                if let toast = store.activeToast {
+                    ToastBannerView(toast: toast) {
+                        dismissToastAnimated()
+                    }
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .top).combined(with: .opacity)
+                    )
                 }
+
+                SearchBarView(
+                    query: $searchQuery,
+                    results: $searchResults,
+                    isSearching: $isSearching,
+                    hasSearchedWithNoResults: $hasSearchedWithNoResults,
+                    onSubmitSearch: runSearch,
+                    onSelectResult: selectSearchResult,
+                    onClearSearch: clearSearch,
+                    onOpenOfflineHelpers: { sheet in
+                        store.selectionHaptic += 1
+                        activeSheet = sheet
+                    }
+                )
+
                 Spacer()
-                if !store.status.has_pairing_file || store.status.pairing_mode == "legacy_lockdown" {
-                    setupReminderBanner
-                }
-                bottomPanel
+
+                BottomActionCard(
+                    selectedCoord: selectedCoord,
+                    onRequestSaveFavorite: {
+                        store.selectionHaptic += 1
+                        newFavoriteName = store.selectedPlaceName ?? ""
+                        showSaveFavoriteAlert = true
+                    },
+                    onOpenSetup: {
+                        store.selectionHaptic += 1
+                        activeSheet = .onboarding
+                    },
+                    onOpenSettings: {
+                        store.selectionHaptic += 1
+                        activeSheet = .settings
+                    }
+                )
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, PinLockDesign.Spacing.small)
+            .padding(.vertical, PinLockDesign.Spacing.xSmall)
+            .animation(PinLockDesign.smoothAnimation, value: store.activeToast)
         }
-        .sheet(isPresented: $showSetup) {
-            SetupView()
-                .environmentObject(store)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .settings:
+                SettingsView()
+            case .onboarding:
+                OnboardingView()
+            case .favorites:
+                FavoritesSheetView(
+                    onSelect: { coord, name in
+                        movePinAndCamera(to: coord, placeName: name)
+                    },
+                    onSelectAndLock: { coord, name in
+                        movePinAndCamera(to: coord, placeName: name)
+                        store.lockLocation(coord)
+                    }
+                )
+            case .coordinates:
+                CoordinatesSheetView(
+                    initialCoordinate: selectedCoord,
+                    onMovePin: { coord in
+                        movePinAndCamera(to: coord)
+                    },
+                    onMoveAndLock: { coord in
+                        movePinAndCamera(to: coord)
+                        store.lockLocation(coord)
+                    }
+                )
+            }
         }
-        .sheet(isPresented: $showFavorites) {
-            favoritesSheet
-        }
-        .sheet(isPresented: $showCoordSheet) {
-            manualCoordinatesSheet
-        }
-        .alert("Save Favorite Location", isPresented: $showSaveFavAlert) {
-            TextField("Label (e.g. Home, Work)", text: $newFavName)
+        .alert("Save Place", isPresented: $showSaveFavoriteAlert) {
+            TextField("Name (e.g. Home, Downtown)", text: $newFavoriteName)
             Button("Save") {
-                store.addFavorite(name: newFavName, coordinate: selectedCoord)
-                newFavName = ""
+                store.addFavorite(name: newFavoriteName, coordinate: selectedCoord)
+                newFavoriteName = ""
             }
             Button("Cancel", role: .cancel) {
-                newFavName = ""
+                newFavoriteName = ""
+            }
+        } message: {
+            Text("Saved places let you lock with one tap—even offline in the subway.")
+        }
+        .onAppear {
+            if !store.isReadyToLock && !store.hasSeenOnboarding {
+                activeSheet = .onboarding
             }
         }
-        .alert("PinLock", isPresented: Binding(
-            get: { store.alertMessage != nil },
-            set: { if !$0 { store.alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(store.alertMessage ?? "")
+        .sensoryFeedback(.success, trigger: store.successHaptic)
+        .sensoryFeedback(.warning, trigger: store.warningHaptic)
+        .sensoryFeedback(.error, trigger: store.errorHaptic)
+        .sensoryFeedback(.selection, trigger: store.selectionHaptic)
+    }
+
+    private var mapLayer: some View {
+        MapReader { proxy in
+            Map(position: $cameraPosition) {
+                UserAnnotation()
+
+                if let lockedCoord = lockedCoordinate {
+                    Annotation("Locked Location", coordinate: lockedCoord, anchor: .bottom) {
+                        MapPinView(variant: .locked, label: "Locked")
+                    }
+                }
+
+                if showSeparateSelectedPin {
+                    Annotation("Target Pin", coordinate: selectedCoord, anchor: .bottom) {
+                        MapPinView(
+                            variant: .selected(isBusy: store.isBusy),
+                            label: store.selectedPlaceName ?? "Pin"
+                        )
+                    }
+                }
+            }
+            .mapStyle(.standard(elevation: .realistic))
+            .mapControls {
+                MapCompass()
+                MapScaleView()
+            }
+            .onTapGesture { screenPoint in
+                guard let coord = proxy.convert(screenPoint, from: .local) else { return }
+                handleMapTap(coord)
+            }
         }
+        .ignoresSafeArea()
     }
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            statusPill
-
-            Spacer()
-
-            Button {
-                manualLatText = String(format: "%.6f", selectedCoord.latitude)
-                manualLngText = String(format: "%.6f", selectedCoord.longitude)
-                showCoordSheet = true
-            } label: {
-                Image(systemName: "number.square.fill")
-                    .font(.title3)
-                    .padding(10)
-                    .background(.ultraThinMaterial, in: Circle())
+        HStack(spacing: PinLockDesign.Spacing.xSmall) {
+            StatusPillView {
+                store.selectionHaptic += 1
+                activeSheet = store.isReadyToLock ? .settings : .onboarding
             }
 
-            Button {
-                showFavorites = true
-            } label: {
-                Image(systemName: "star.fill")
-                    .font(.title3)
-                    .foregroundStyle(.yellow)
-                    .padding(10)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
+            Spacer(minLength: PinLockDesign.Spacing.xSmall)
 
-            Button {
-                showSetup = true
-            } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.title3)
-                    .padding(10)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
+            topActionButtons
         }
     }
 
-    private var statusPill: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 10, height: 10)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(statusTitle)
-                    .font(.caption.bold())
-                if let live = store.liveCoordinate {
-                    Text(String(format: "iOS GPS: %.4f, %.4f", live.latitude, live.longitude))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(store.status.message)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+    @ViewBuilder
+    private var topActionButtons: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+                actionButtonRow
             }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-    }
-
-    private var statusColor: Color {
-        switch store.status.state {
-        case "locked": return .green
-        case "connecting", "mounting_ddi", "starting_vpn": return .orange
-        case "error": return .red
-        default: return .gray
+        } else {
+            actionButtonRow
         }
     }
 
-    private var statusTitle: String {
-        switch store.status.state {
-        case "locked": return "Location Locked"
-        case "pairing": return "Pairing..."
-        case "starting_vpn": return "Starting WireGuard..."
-        case "connecting": return "Connecting..."
-        case "mounting_ddi": return "Mounting DDI..."
-        case "error": return "Reconnecting / Error"
-        default: return "Real GPS (Idle)"
-        }
-    }
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Search city, address, or place...", text: $searchQuery)
-                .textInputAutocapitalization(.words)
-                .submitLabel(.search)
-                .onSubmit {
-                    runSearch()
-                }
-            if isSearching {
-                ProgressView()
-                    .scaleEffect(0.8)
-            } else if !searchQuery.isEmpty {
-                Button {
-                    searchQuery = ""
-                    searchResults = []
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
+    private var actionButtonRow: some View {
+        HStack(spacing: PinLockDesign.Layout.glassContainerSpacing) {
+            Button("Enter coordinates", systemImage: "number") {
+                store.selectionHaptic += 1
+                activeSheet = .coordinates
             }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-    }
+            .labelStyle(.iconOnly)
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .pinLockGlassCircleButton()
+            .accessibilityHint("Type or paste latitude and longitude")
 
-    private var searchResultsList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(searchResults.enumerated()), id: \.offset) { _, item in
-                    Button {
-                        selectSearchResult(item)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name ?? "Unknown Place")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            if let subtitle = item.placemark.title {
-                                Text(subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                    }
-                    Divider()
-                }
+            Button("Saved places", systemImage: "star.fill") {
+                store.selectionHaptic += 1
+                activeSheet = .favorites
             }
-        }
-        .frame(maxHeight: 200)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private var setupReminderBanner: some View {
-        Button {
-            showSetup = true
-        } label: {
-            HStack {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.yellow)
-                Text(
-                    store.status.pairing_mode == "legacy_lockdown"
-                        ? "iOS 27 needs Remote Pairing (.rppairing) — open Setup"
-                        : "Setup needed: Import pairing file & WireGuard config"
-                )
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Spacer()
-                Text("Open Setup")
-                    .font(.caption.bold())
-            }
-            .padding(12)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-        }
-    }
-
-    private var bottomPanel: some View {
-        VStack(spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Selected Pin (tap map to move)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(String(format: "%.6f, %.6f", selectedCoord.latitude, selectedCoord.longitude))
-                        .font(.subheadline.monospacedDigit().bold())
-                }
-                Spacer()
-                Button {
-                    showSaveFavAlert = true
-                } label: {
-                    Label("Save", systemImage: "star")
+            .labelStyle(.iconOnly)
+            .font(.headline)
+            .foregroundStyle(.yellow)
+            .pinLockGlassCircleButton()
+            .overlay(alignment: .topTrailing) {
+                if !store.favorites.isEmpty {
+                    Text("\(min(store.favorites.count, 99))")
                         .font(.caption.bold())
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    UIPasteboard.general.string = String(format: "%.6f, %.6f", selectedCoord.latitude, selectedCoord.longitude)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.caption.bold())
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if store.status.state == "error" {
-                Text(store.status.message)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    store.lockLocation(selectedCoord)
-                } label: {
-                    Label(
-                        store.status.state == "locked" ? "Move Locked Location" : "Lock Location Here",
-                        systemImage: "lock.fill"
-                    )
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-
-                if isLockActive {
-                    Button(role: .destructive) {
-                        store.resetLocation()
-                    } label: {
-                        Label("Reset", systemImage: "location.slash.fill")
-                            .font(.headline)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.blue, in: Capsule())
+                        .offset(x: 4, y: -4)
+                        .accessibilityHidden(true)
                 }
             }
-        }
-        .padding(14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-    }
+            .accessibilityHint("\(store.favorites.count) saved places")
 
-    private var favoritesSheet: some View {
-        NavigationStack {
-            List {
-                if store.favorites.isEmpty {
-                    Text("No saved locations yet. Tap Save on the bottom card to bookmark any pin.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.favorites) { fav in
-                        Button {
-                            let coord = CLLocationCoordinate2D(latitude: fav.latitude, longitude: fav.longitude)
-                            movePinAndCamera(to: coord)
-                            showFavorites = false
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(fav.name)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                Text(String(format: "%.6f, %.6f", fav.latitude, fav.longitude))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
+            Button("Settings", systemImage: "gearshape.fill") {
+                store.selectionHaptic += 1
+                activeSheet = .settings
+            }
+            .labelStyle(.iconOnly)
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .pinLockGlassCircleButton()
+            .overlay(alignment: .topTrailing) {
+                if store.needsSetupAttention {
+                    Circle()
+                        .fill(.orange)
+                        .frame(width: 11, height: 11)
+                        .overlay {
+                            Circle().strokeBorder(.white, lineWidth: 1.5)
                         }
-                    }
-                    .onDelete(perform: store.removeFavorites)
+                        .offset(x: 2, y: -2)
+                        .accessibilityHidden(true)
                 }
             }
-            .navigationTitle("Saved Locations")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { showFavorites = false }
-                }
-            }
+            .accessibilityHint(store.needsSetupAttention ? "Setup attention needed" : "Open settings and help")
         }
     }
 
-    private var manualCoordinatesSheet: some View {
-        NavigationStack {
-            Form {
-                Section("Enter Coordinates (WGS-84)") {
-                    TextField("Latitude (-90 to 90)", text: $manualLatText)
-                        .keyboardType(.numbersAndPunctuation)
-                    TextField("Longitude (-180 to 180)", text: $manualLngText)
-                        .keyboardType(.numbersAndPunctuation)
-                }
-                Section {
-                    Button("Jump to Coordinates") {
-                        if let lat = Double(manualLatText.trimmingCharacters(in: .whitespaces)),
-                           let lng = Double(manualLngText.trimmingCharacters(in: .whitespaces)),
-                           (-90.0...90.0).contains(lat),
-                           (-180.0...180.0).contains(lng)
-                        {
-                            movePinAndCamera(to: CLLocationCoordinate2D(latitude: lat, longitude: lng))
-                            showCoordSheet = false
-                        } else {
-                            store.alertMessage = "Enter valid numbers: Latitude [-90..90], Longitude [-180..180]."
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Coordinates")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Cancel") { showCoordSheet = false }
-                }
-            }
-        }
+    private func handleMapTap(_ coord: CLLocationCoordinate2D) {
+        selectedCoord = coord
+        searchResults = []
+        hasSearchedWithNoResults = false
+        store.selectionHaptic += 1
+        store.resolvePlaceName(for: coord)
+        dismissKeyboard()
     }
 
     private func runSearch() {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
+
+        if !store.isOnline {
+            searchResults = []
+            hasSearchedWithNoResults = true
+            store.warningHaptic += 1
+            return
+        }
+
         isSearching = true
-        let req = MKLocalSearch.Request()
-        req.naturalLanguageQuery = query
-        MKLocalSearch(request: req).start { response, _ in
-            DispatchQueue.main.async {
+        hasSearchedWithNoResults = false
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = query
+        MKLocalSearch(request: request).start { response, _ in
+            Task { @MainActor in
                 isSearching = false
-                searchResults = response?.mapItems ?? []
+                let items = response?.mapItems ?? []
+                searchResults = items
+                hasSearchedWithNoResults = items.isEmpty
             }
         }
     }
 
     private func selectSearchResult(_ item: MKMapItem) {
         let coord = item.placemark.coordinate
-        movePinAndCamera(to: coord)
+        let name = item.name ?? "Selected Place"
+        movePinAndCamera(to: coord, placeName: name)
         searchResults = []
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        hasSearchedWithNoResults = false
+        store.selectionHaptic += 1
+        store.showToast("Selected \(name)", subtitle: "Tap Lock Location Here to pin GPS", icon: "mappin.and.ellipse", style: .info)
+        dismissKeyboard()
     }
 
-    private func movePinAndCamera(to coord: CLLocationCoordinate2D) {
+    private func clearSearch() {
+        searchQuery = ""
+        searchResults = []
+        hasSearchedWithNoResults = false
+        store.selectionHaptic += 1
+        dismissKeyboard()
+    }
+
+    private func movePinAndCamera(to coord: CLLocationCoordinate2D, placeName: String? = nil) {
         selectedCoord = coord
-        cameraPosition = .region(
-            MKCoordinateRegion(
-                center: coord,
-                span: MKCoordinateSpan(latitudeDelta: 0.04, longitudeDelta: 0.04)
-            )
+        store.resolvePlaceName(for: coord, knownName: placeName)
+        let region = MKCoordinateRegion(
+            center: coord,
+            span: MKCoordinateSpan(latitudeDelta: 0.035, longitudeDelta: 0.035)
         )
+        if reduceMotion {
+            cameraPosition = .region(region)
+        } else {
+            withAnimation(PinLockDesign.smoothAnimation) {
+                cameraPosition = .region(region)
+            }
+        }
+    }
+
+    private func dismissToastAnimated() {
+        if reduceMotion {
+            store.dismissToast()
+        } else {
+            withAnimation(PinLockDesign.smoothAnimation) {
+                store.dismissToast()
+            }
+        }
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }

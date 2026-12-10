@@ -149,6 +149,17 @@ pub extern "C" fn pinlock_reset_location() -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn pinlock_nudge_reconnect() -> i32 {
+    match engine().and_then(|e| e.nudge_reconnect()) {
+        Ok(()) => 0,
+        Err(err) => {
+            log_info(format!("nudge_reconnect error: {err}"));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn pinlock_download_ddi() -> i32 {
     match engine().and_then(|e| e.download_ddi()) {
         Ok(()) => 0,

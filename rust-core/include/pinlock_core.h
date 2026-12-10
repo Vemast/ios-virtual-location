@@ -19,6 +19,7 @@ int32_t pinlock_start_wg(void);
 int32_t pinlock_stop_wg(void);
 int32_t pinlock_lock_location(double lat, double lng);
 int32_t pinlock_reset_location(void);
+int32_t pinlock_nudge_reconnect(void);
 int32_t pinlock_download_ddi(void);
 int32_t pinlock_has_cached_ddi(void);
 char *pinlock_get_status_json(void);
