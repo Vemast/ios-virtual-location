@@ -1,0 +1,105 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+}
+
+/* iOS-authentic Liquid Glass / UltraThinMaterial surfaces from DesignTokens.swift */
+.pinlock-glass-card {
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 6px 28px rgba(0, 0, 0, 0.14);
+}
+
+.pinlock-glass-capsule {
+  background: rgba(255, 255, 255, 0.8);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
+}
+
+.pinlock-glass-circle {
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 3px 16px rgba(0, 0, 0, 0.12);
+}
+
+/* Leaflet map tweaks for clean full-bleed iOS MapKit look */
+.leaflet-container {
+  width: 100%;
+  height: 100%;
+  font-family: inherit;
+  z-index: 0;
+}
+
+.leaflet-control-attribution {
+  font-size: 10px !important;
+  background: rgba(255, 255, 255, 0.65) !important;
+  backdrop-filter: blur(8px);
+  border-top-left-radius: 6px;
+}
+
+.pinlock-div-icon {
+  background: transparent;
+  border: none;
+}
+
+@keyframes pinlock-pulse-ring {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.48;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+.pinlock-pulse-ring {
+  animation: pinlock-pulse-ring 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes pinlock-status-breathe {
+  0%,
+  100% {
+    transform: scale(0.9);
+    opacity: 0.38;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.18;
+  }
+}
+
+.pinlock-status-breathe {
+  animation: pinlock-status-breathe 2.4s ease-in-out infinite;
+}
+
+@keyframes pinlock-pin-pop {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.6;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.pinlock-pin-pop {
+  animation: pinlock-pin-pop 0.18s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}

@@ -1,0 +1,5 @@
+{
+  "name": "PinLock",
+  "description": "Untethered virtual location control with interactive map pinning, saved places, coordinate entry, WireGuard loopback config, and offline diagnostics.",
+  "requestFramePermissions": ["geolocation"]
+}
