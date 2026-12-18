@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.7
 
 ### Quality of Life
 - **Lock Alerts:** A notification tells you when a lock drops while PinLock is in the background (after a short grace period for quick reconnects), when it comes back, and when PinLock is closed while locked. Permission is requested after your first successful lock.
