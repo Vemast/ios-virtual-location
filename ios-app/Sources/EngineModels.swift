@@ -78,6 +78,8 @@ struct EngineStatusPayload: Codable, Equatable, Sendable {
     var pairing_mode: String
     var has_cached_ddi: Bool
     var device_ip: String
+    /// The VPN client's tunnel address (e.g. `10.7.0.2`), used by `TunnelPreflight`.
+    var client_ip: String
     var use_internal_wg: Bool
     var rp_port: UInt16
     var ddi_status: String
@@ -95,6 +97,7 @@ struct EngineStatusPayload: Codable, Equatable, Sendable {
         pairing_mode: String,
         has_cached_ddi: Bool,
         device_ip: String,
+        client_ip: String,
         use_internal_wg: Bool,
         rp_port: UInt16,
         ddi_status: String,
@@ -111,6 +114,7 @@ struct EngineStatusPayload: Codable, Equatable, Sendable {
         self.pairing_mode = pairing_mode
         self.has_cached_ddi = has_cached_ddi
         self.device_ip = device_ip
+        self.client_ip = client_ip
         self.use_internal_wg = use_internal_wg
         self.rp_port = rp_port
         self.ddi_status = ddi_status
@@ -131,6 +135,7 @@ struct EngineStatusPayload: Codable, Equatable, Sendable {
         let cached = try container.decodeIfPresent(Bool.self, forKey: .has_cached_ddi) ?? false
         has_cached_ddi = cached
         device_ip = try container.decodeIfPresent(String.self, forKey: .device_ip) ?? "10.7.0.1"
+        client_ip = try container.decodeIfPresent(String.self, forKey: .client_ip) ?? "10.7.0.2"
         use_internal_wg = try container.decodeIfPresent(Bool.self, forKey: .use_internal_wg) ?? false
         rp_port = try container.decodeIfPresent(UInt16.self, forKey: .rp_port) ?? 49152
         ddi_status = try container.decodeIfPresent(String.self, forKey: .ddi_status)
@@ -151,6 +156,7 @@ struct EngineStatusPayload: Codable, Equatable, Sendable {
         pairing_mode: "none",
         has_cached_ddi: false,
         device_ip: "10.7.0.1",
+        client_ip: "10.7.0.2",
         use_internal_wg: false,
         rp_port: 49152,
         ddi_status: "not_downloaded",

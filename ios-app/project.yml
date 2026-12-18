@@ -34,6 +34,9 @@ targets:
           - "-lresolv"
         "ARCHS[sdk=iphoneos*]": arm64
         ENABLE_BITCODE: NO
+    scheme:
+      testTargets:
+        - PinLockTests
     dependencies:
       - sdk: CoreLocation.framework
       - sdk: AVFoundation.framework
@@ -41,3 +44,17 @@ targets:
       - sdk: Network.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
+  PinLockTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/PinLockTests
+    dependencies:
+      - target: PinLock
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.pinlock.app.tests
+        # Needed to import the app module, whose bridging header includes the Rust FFI header.
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../rust-core/include"

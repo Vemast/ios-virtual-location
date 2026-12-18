@@ -8,6 +8,8 @@ PinLock is a local-only developer utility:
 - `PinLock-Setup` writes its backup `PinLock.rppairing` with owner-only (`0600`) permissions on macOS.
 - Both Clash Mi (`PinLock-ClashMi.yaml`) and WireGuard (`PinLock.conf`) loop only `/32` traffic targeting the device's local Apple pairing tunnel (`10.7.0.1/32` or `198.19.0.1/32`), leaving normal internet traffic untouched.
 - Diagnostic logs in **Settings → Advanced & Diagnostics** never log pairing keys, private keys, or credentials, and round locked coordinates to ~100 m so logs pasted into public issues don't reveal exact locations.
+- Pasting a Google Maps or Apple Maps **short** share link (`maps.app.goo.gl`, `maps.apple/p/…`) sends that link to Google or Apple to expand it, using an ephemeral session with no cookies. Coordinates and full map links are read entirely on the device.
+- Before locking, PinLock checks how iOS would route traffic to the tunnel IP using a local route lookup that sends no packets, and refuses to start a lock while the loopback VPN is off. Setup Check's connection test only runs when that traffic would stay inside a VPN tunnel.
 - The Developer Disk Image download is checked against the SHA-384 digests in its `BuildManifest.plist` before use (iOS additionally verifies Apple's signed personalization ticket when mounting).
 
 ## Supply Chain

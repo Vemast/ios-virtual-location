@@ -3,6 +3,7 @@ import SwiftUI
 
 struct BottomActionCard: View {
     @Environment(PinLockStore.self) private var store
+    @Environment(\.openURL) private var openURL
 
     let selectedCoord: CLLocationCoordinate2D?
     let onUIInteraction: () -> Void
@@ -13,6 +14,7 @@ struct BottomActionCard: View {
     let onOpenSetup: () -> Void
     let onOpenSettings: () -> Void
     let onOpenDisclaimers: () -> Void
+    let onSelectLastPin: (LastPin) -> Void
 
     @State private var copiedRecently = false
     @State private var copyFeedbackTask: Task<Void, Never>?
@@ -65,10 +67,15 @@ struct BottomActionCard: View {
                 pinHeaderRow(for: coord)
             } else {
                 emptySelectionHeader
+                if let lastPin = store.lastPin, !store.isLockActive {
+                    lastPinRow(lastPin)
+                }
             }
 
             if !store.isReadyToLock {
                 setupCallout
+            } else if store.lockBlockedByTunnelOff && !store.isLockActive {
+                tunnelOffCallout
             } else if store.status.state == "error" {
                 errorCallout
             } else if store.status.state == "reconnecting" {
@@ -290,14 +297,111 @@ struct BottomActionCard: View {
             ProgressView()
                 .controlSize(.small)
                 .tint(.orange)
-            Text("Tunnel interrupted — retrying connection…")
+            Text(
+                store.tunnelRoute.vpnIsOff
+                    ? "\(store.vpnAppChoice.shortName) is off. Turn it back on to restore your pin."
+                    : "Tunnel interrupted — retrying connection…"
+            )
                 .font(.footnote)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer()
+            Spacer(minLength: 0)
+            if store.tunnelRoute.vpnIsOff, let vpnAppURL = store.vpnAppURL {
+                Button("Open") {
+                    onUIInteraction()
+                    openURL(vpnAppURL)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityLabel("Open \(store.vpnAppChoice.shortName)")
+            }
         }
         .padding(PinLockDesign.Spacing.small)
         .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: PinLockDesign.Radius.control))
+    }
+
+    /// Shown when Lock was tapped while the loopback VPN is off.
+    private var tunnelOffCallout: some View {
+        let vpnName = store.vpnAppChoice.shortName
+        return VStack(alignment: .leading, spacing: PinLockDesign.Spacing.xSmall) {
+            HStack(alignment: .top, spacing: PinLockDesign.Spacing.xSmall) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .accessibilityHidden(true)
+                Text("\(vpnName) is off. Turn on the PinLock profile in \(vpnName), then lock again.")
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: PinLockDesign.Spacing.xSmall) {
+                if let vpnAppURL = store.vpnAppURL {
+                    Button("Open \(vpnName)", systemImage: "arrow.up.forward.app") {
+                        onUIInteraction()
+                        openURL(vpnAppURL)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                if let selectedCoord {
+                    Button("Try Anyway") {
+                        onUIInteraction()
+                        store.lockLocation(selectedCoord, skipTunnelCheck: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityHint("Locks without checking for \(vpnName)")
+                }
+            }
+        }
+        .padding(PinLockDesign.Spacing.small)
+        .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: PinLockDesign.Radius.control))
+    }
+
+    /// The last locked place. Tapping moves the pin there; the user then chooses whether to lock it.
+    private func lastPinRow(_ pin: LastPin) -> some View {
+        Button {
+            onUIInteraction()
+            onSelectLastPin(pin)
+        } label: {
+            HStack(spacing: PinLockDesign.Spacing.xSmall) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.blue)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Last Pin: \(pin.displayName)")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text("Locked \(pin.lockedAt, format: .relative(presentation: .named))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, PinLockDesign.Spacing.small)
+            .padding(.vertical, PinLockDesign.Spacing.xSmall)
+            .frame(maxWidth: .infinity, minHeight: PinLockDesign.Layout.minTouchTarget, alignment: .leading)
+            .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: PinLockDesign.Radius.control))
+            .contentShape(RoundedRectangle(cornerRadius: PinLockDesign.Radius.control))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Moves the pin here so you can lock it again")
+        .accessibilityAction(named: "Forget Last Pin") {
+            store.forgetLastPin()
+        }
+        .contextMenu {
+            Button("Forget Last Pin", systemImage: "trash", role: .destructive) {
+                store.forgetLastPin()
+            }
+        }
     }
 
     private var realFixRecoveryCallout: some View {

@@ -16,6 +16,8 @@ struct ContentView: View {
     @State private var searchResults: [MKMapItem] = []
     @State private var isSearching = false
     @State private var hasSearchedWithNoResults = false
+    /// Coordinates or a map link recognized in `searchQuery`.
+    @State private var directMatch: LocationInput?
 
 
     @State private var activeSheet: ActiveSheet?
@@ -40,7 +42,7 @@ struct ContentView: View {
     }
 
     private var isSearchDropdownOpen: Bool {
-        !searchResults.isEmpty || !searchCompleter.suggestions.isEmpty || hasSearchedWithNoResults
+        !searchResults.isEmpty || !searchCompleter.suggestions.isEmpty || hasSearchedWithNoResults || directMatch != nil
     }
 
     private var isSearchOverlayActive: Bool {
@@ -102,6 +104,11 @@ struct ContentView: View {
                         registerUIInteraction()
                         store.selectionHaptic += 1
                         activeSheet = .disclaimers
+                    },
+                    onSelectLastPin: { pin in
+                        registerUIInteraction()
+                        store.selectionHaptic += 1
+                        movePinAndCamera(to: pin.coordinate, placeName: pin.name)
                     }
                 )
                 .onGeometryChange(for: CGRect.self) { proxy in
@@ -199,6 +206,12 @@ struct ContentView: View {
         }
         .task(id: searchQuery) {
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            directMatch = LocationInputParser.parse(trimmed)
+            guard directMatch == nil else {
+                // Coordinates and map links don't need place suggestions.
+                searchCompleter.clear()
+                return
+            }
             guard !trimmed.isEmpty, store.isOnline else {
                 searchCompleter.clear()
                 return
@@ -290,7 +303,12 @@ struct ContentView: View {
                 results: $searchResults,
                 isSearching: $isSearching,
                 hasSearchedWithNoResults: $hasSearchedWithNoResults,
+                directMatch: directMatch,
                 onSubmitSearch: {
+                    registerUIInteraction()
+                    runSearch()
+                },
+                onSelectDirectMatch: {
                     registerUIInteraction()
                     runSearch()
                 },
@@ -557,6 +575,7 @@ struct ContentView: View {
     private func clearSelectedPin() {
         interaction.pendingTapTask?.cancel()
         interaction.pendingTapTask = nil
+        store.lockBlockedByTunnelOff = false
         selectedCoord = nil
         store.selectedPlaceName = nil
         store.cancelPendingGeocode()
@@ -587,6 +606,7 @@ struct ContentView: View {
             searchResults = []
             searchCompleter.suggestions = []
             hasSearchedWithNoResults = false
+            directMatch = nil
             isSearchFocused = false
             dismissKeyboard()
             return
@@ -641,6 +661,15 @@ struct ContentView: View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
 
+        // Coordinates work offline; map links are read locally when they contain coordinates.
+        if let input = LocationInputParser.parse(query) {
+            openLocationInput(input)
+            return
+        }
+        runPlaceSearch(query)
+    }
+
+    private func runPlaceSearch(_ query: String) {
         if !store.isOnline {
             searchResults = []
             searchCompleter.suggestions = []
@@ -666,6 +695,73 @@ struct ContentView: View {
             searchResults = items
             hasSearchedWithNoResults = items.isEmpty
         }
+    }
+
+    private func openLocationInput(_ input: LocationInput) {
+        switch input {
+        case let .coordinate(latitude, longitude, label, _):
+            let coord = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            dismissSearchUI()
+            store.selectionHaptic += 1
+            movePinAndCamera(to: coord, placeName: label)
+            store.showToast(
+                "Selected \(label ?? coord.pinLockDisplayString)",
+                subtitle: "Tap Lock Location Here to pin GPS",
+                icon: "mappin.and.ellipse",
+                style: .info
+            )
+
+        case let .placeSearch(query, _):
+            directMatch = nil
+            runPlaceSearch(query)
+
+        case let .shortLink(url, _):
+            guard store.isOnline else {
+                store.warningHaptic += 1
+                store.showToast("Internet Required", subtitle: "Opening a map link needs a connection", icon: "wifi.slash", style: .warning)
+                return
+            }
+            interaction.searchTask?.cancel()
+            isSearching = true
+            interaction.searchTask = Task { @MainActor in
+                let resolved = await LocationInputParser.resolveShortLink(url)
+                guard !Task.isCancelled else { return }
+                isSearching = false
+                let expanded = resolved.map { LocationInputParser.parseLink($0) }
+                switch expanded {
+                case .coordinate?, .placeSearch?:
+                    if let expanded { openLocationInput(expanded) }
+                default:
+                    store.errorHaptic += 1
+                    store.showToast(
+                        "Couldn't Read That Link",
+                        subtitle: "Copy the coordinates from the map app instead",
+                        icon: "exclamationmark.triangle.fill",
+                        style: .error
+                    )
+                }
+            }
+
+        case .unsupportedLink:
+            store.warningHaptic += 1
+            store.showToast(
+                "Link Not Supported",
+                subtitle: "Paste a Google Maps or Apple Maps link, or coordinates",
+                icon: "link",
+                style: .warning
+            )
+        }
+    }
+
+    private func dismissSearchUI() {
+        interaction.searchTask?.cancel()
+        isSearching = false
+        searchResults = []
+        searchCompleter.suggestions = []
+        hasSearchedWithNoResults = false
+        directMatch = nil
+        isSearchFocused = false
+        dismissKeyboard()
     }
 
     private func selectSuggestion(_ completion: MKLocalSearchCompletion) {
@@ -710,6 +806,7 @@ struct ContentView: View {
         searchResults = []
         searchCompleter.clear()
         hasSearchedWithNoResults = false
+        directMatch = nil
         store.selectionHaptic += 1
     }
 
@@ -720,6 +817,7 @@ struct ContentView: View {
         searchResults = []
         searchCompleter.clear()
         hasSearchedWithNoResults = false
+        directMatch = nil
         isSearchFocused = false
         store.selectionHaptic += 1
         dismissKeyboard()

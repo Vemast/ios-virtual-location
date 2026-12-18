@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Quality of Life
+- **Lock Alerts:** A notification tells you when a lock drops while PinLock is in the background (after a short grace period for quick reconnects), when it comes back, and when PinLock is closed while locked. Permission is requested after your first successful lock.
+- **Signing Expiry Warnings:** PinLock reads the expiry date of the free Apple ID signature from its embedded provisioning profile, warns in the app during the last 2 days, and schedules reminders 24 hours and 2 hours before it stops opening.
+- **Instant "Clash Mi Is Off" Check:** Before locking, PinLock checks (without sending anything) whether traffic to the tunnel IP would go through the loopback VPN. If not, it says so immediately with **Open Clash Mi** and **Try Anyway** buttons instead of timing out, and the reconnecting banner explains when the VPN was turned off.
+- **Last Pin:** The last locked place is remembered across launches and shown at the bottom of the map. Tap it to move the pin there, then lock when you're ready.
+- **Coordinates & Map Links in Search:** Paste decimal or degrees-minutes-seconds coordinates, Google Maps links, Apple Maps links, `geo:` links, or share-sheet text containing a short link. Coordinates work offline.
+- **Setup Check:** A live checklist in Settings covering the pairing file, tunnel, connection test, background location, alerts, signature expiry, and offline support, each with a one-tap fix.
+- **Tests:** Added a Swift Testing unit test target (`ios-app/Tests/PinLockTests`) for coordinate/link parsing, provisioning-profile parsing, lock-drop alerts, and tunnel route classification.
+
 ### Security & Performance Audit
 See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for full details.
 - **Private Key Storage:** Pairing records, WireGuard keys, config, and the Developer Disk Image cache moved from the user-visible `Documents/PinLockData` folder (Files app / Finder file sharing) to private `Application Support/PinLockData`, written atomically with `0600` permissions and excluded from backups. Existing installs migrate automatically on first launch (keys preserved), and pairing files pushed by `PinLock-Setup` are validated, installed privately, and removed from Documents.

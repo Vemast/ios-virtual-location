@@ -160,6 +160,27 @@ struct SettingsView: View {
                 }
             }
             .padding(.vertical, 2)
+
+            NavigationLink {
+                SetupChecklistView(onSendVpnConfig: sendVpnConfig)
+            } label: {
+                LabeledContent {
+                    let issues = store.setupIssueCount
+                    Text(issues == 0 ? "All Good" : "\(issues) to Fix")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(issues == 0 ? .green : .orange)
+                } label: {
+                    Label("Setup Check", systemImage: "checklist")
+                }
+            }
+        }
+    }
+
+    private func sendVpnConfig() {
+        if store.vpnAppChoice == .clashMi {
+            launchClashMiImport()
+        } else {
+            presentConfigShareSheet()
         }
     }
 

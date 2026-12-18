@@ -16,7 +16,7 @@
 | L-4 | Low | Pairing-file import reads arbitrarily large files into memory | Fixed |
 | L-5 | Low | FFI exports dereference raw pointers but are declared safe | Fixed |
 | L-6 | Low | Precise locked coordinates in diagnostic logs that users paste into public issues | Fixed |
-| I-1 | Info | Tunnel IP is contacted over the real network when the loopback VPN is off | Open (recommendation) |
+| I-1 | Info | Tunnel IP is contacted over the real network when the loopback VPN is off | Partially fixed (user-started locks are checked) |
 | I-2 | Info | Two RustSec advisories in transitive dependencies | Not exploitable; documented |
 | I-3 | Info | DDI source is a third-party repo's `main` branch | Mitigated (L-1); design note |
 | P-1 | Perf | Map panning re-renders the entire UI tree every frame | Fixed (measured) |
@@ -80,11 +80,13 @@ The file picker accepts any file type (`.item`) and `Data(contentsOf:)` read it 
 
 The bug-report template asks users to paste diagnostic logs into public GitHub issues, and logs contained locked coordinates to 6 decimals (~10 cm). Log lines now round to 3 decimals (~100 m); the on-screen status is unchanged.
 
-### I-1 — Tunnel IP reachable over the real network when the VPN is off (Info) — Open
+### I-1 — Tunnel IP reachable over the real network when the VPN is off (Info) — Partially fixed
 
 When Clash Mi or WireGuard is off, connections to `10.7.0.1` / `198.19.0.1` follow the normal routing table. This was observed in the simulator: the lock attempt sent traffic toward `10.7.0.1` over the Mac's network. On a network where that address is routable (for example a corporate `10.x` LAN), another host receives the pairing handshake attempts. Pair-verify is challenge/response, so the pairing key itself is not disclosed.
 
-**Recommendation:** before connecting, confirm a `utun` interface carries the expected client address (`10.7.0.2` / `198.19.0.2`, via `getifaddrs`) and otherwise show "Turn on Clash Mi". Not applied automatically because it needs on-device verification with both Clash Mi and WireGuard; a wrong guess would block all locking.
+**Update (follow-up PR):** PinLock now runs a route lookup before every user-started lock (`TunnelPreflight.swift`): a connected UDP socket reveals which local address and interface iOS would use for the tunnel IP, without sending anything. If the route goes over Wi-Fi/cellular or there is no route, the lock is refused with "Clash Mi is off" (a **Try Anyway** button remains in case the check is ever wrong on a particular setup). Unknown results never block.
+
+**Still open:** the Rust engine's automatic reconnect loop (after a lock was already active) does not run this check, so if the VPN is switched off mid-lock, reconnect attempts can still go out over the real network. Enforcing the same check in `connect_location_client` would close this, but it changes engine behavior without an escape hatch and should be verified on a device with both Clash Mi and WireGuard first.
 
 ### I-2 — RustSec advisories (Info) — Not exploitable
 

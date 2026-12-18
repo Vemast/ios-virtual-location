@@ -125,12 +125,14 @@ Wait until you see **`ALL DONE!`** before pressing **Enter** and unplugging the 
 1. Make sure **PinLock** is switched **ON** inside **Clash Mi** (or **WireGuard** if you chose the fallback).
 2. Open **PinLock**—the map opens centered near your current location. You can:
    - **Tap once** anywhere on the map to place a pin *(quick double-tap or one-finger drag-zoom safely zooms the map without accidentally dropping a pin)*.
-   - **Search** at the top with live autocomplete suggestions.
+   - **Search** at the top with live autocomplete suggestions. You can also paste **coordinates** (`40.758, -73.9855`, `40°45'28.8"N 73°59'07.8"W`, …) or a **Google Maps / Apple Maps link**, including share links like `maps.app.goo.gl/…`. Coordinates work offline.
+   - Tap **Last Pin** at the bottom to jump back to the last place you locked (for example after a reboot or the weekly re-sign), then choose whether to lock it. Long-press it to forget it.
    - Use the **floating buttons on the right** to open the **Map Type menu** (`Standard`, `Hybrid`, or `Satellite`), **Jump to Locked Pin**, or **Recenter** on your live/current GPS.
    - Tap **`×`** on a selected pin card to dismiss the temporary pin and collapse the bottom bar, or tap **`★`** for **Saved Places**.
-3. Tap **Lock Location Here**.
-4. Wait 1–3 seconds for the green **Location Locked** pill + toast notification.
-5. Verify in **Apple Maps** or **Google Maps**, then **unplug USB (if connected), switch apps, or lock your screen**—your location stays pinned until you tap **Reset**!
+3. Tap **Lock Location Here**. If Clash Mi (or WireGuard) is off, PinLock says so right away instead of timing out.
+4. Wait 1–3 seconds for the green **Location Locked** pill + toast notification. The first time, PinLock asks to send notifications so it can **alert you if the lock drops** in the background, if PinLock is closed while locked, and the day before a free Apple ID signature expires.
+5. Not sure something is set up right? Open **Settings → Setup Check** for a live checklist (pairing file, tunnel, connection, background location, alerts, signature expiry, offline support) with a fix button for each item.
+6. Verify in **Apple Maps** or **Google Maps**, then **unplug USB (if connected), switch apps, or lock your screen**—your location stays pinned until you tap **Reset**!
 
 ### How Offline Mode Works (Clash Mi vs. WireGuard)
 - **Why Clash Mi is recommended:** Unlike the official WireGuard iOS app, **Clash Mi** uses a native Mihomo TUN (`loopback-address`) that reflects `10.7.0.1` directly inside Clash Mi's VPN extension — **without** running a UDP Noise server inside PinLock (`127.0.0.1:51820`) and **without** blocking activation when there is no internet.

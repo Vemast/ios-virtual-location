@@ -69,6 +69,9 @@ pub struct EngineStatus {
     pub pairing_mode: String,
     pub has_cached_ddi: bool,
     pub device_ip: String,
+    /// The VPN client's own tunnel address (e.g. `10.7.0.2`), derived from `device_ip`.
+    /// The app uses it to check that traffic to `device_ip` is routed through the PinLock tunnel.
+    pub client_ip: String,
     pub use_internal_wg: bool,
     pub rp_port: u16,
     pub ddi_status: String,
@@ -527,6 +530,7 @@ impl PinLockEngine {
             has_pairing_file: self.has_pairing_file(),
             pairing_mode: self.pairing_mode().to_string(),
             has_cached_ddi: has_ddi,
+            client_ip: tunnel_client_ip(&snap.config.device_ip),
             device_ip: snap.config.device_ip,
             use_internal_wg: snap.config.use_internal_wg,
             rp_port: snap.config.rp_port,
@@ -1646,9 +1650,29 @@ fn save_config(data_dir: &Path, cfg: &PersistedConfig) -> Result<(), String> {
     write_private_file(&path, json.as_bytes()).map_err(|e| format!("failed writing config: {e}"))
 }
 
+/// The VPN client's tunnel address for `device_ip`, matching the generated Clash Mi and WireGuard configs.
+fn tunnel_client_ip(device_ip: &str) -> String {
+    std::net::Ipv4Addr::from(crate::wg_loopback::derive_tunnel_pair(device_ip).0).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_client_ip_matches_generated_vpn_configs() {
+        for (device_ip, expected) in [
+            ("10.7.0.1", "10.7.0.2"),
+            ("198.19.0.1", "198.19.0.2"),
+            ("10.20.30.40", "10.20.30.41"),
+            ("not an ip", "10.7.0.2"),
+        ] {
+            let client = tunnel_client_ip(device_ip);
+            assert_eq!(client, expected, "device_ip {device_ip}");
+            let yaml = crate::wg_loopback::render_clash_mi_loopback_yaml(device_ip);
+            assert!(yaml.contains(&format!("    - {client}/30\n")), "Clash Mi YAML for {device_ip}");
+        }
+    }
 
     #[test]
     fn reconnect_backoff_progression() {
@@ -1713,6 +1737,7 @@ mod tests {
             pairing_mode: "remote_pairing".to_string(),
             has_cached_ddi: true,
             device_ip: "10.7.0.1".to_string(),
+            client_ip: tunnel_client_ip("10.7.0.1"),
             use_internal_wg: true,
             rp_port: 49152,
             ddi_status: "ready".to_string(),
@@ -1721,6 +1746,7 @@ mod tests {
         };
         let encoded = serde_json::to_string(&status).expect("serialize EngineStatus");
         let parsed: serde_json::Value = serde_json::from_str(&encoded).expect("parse JSON");
+        assert_eq!(parsed["client_ip"], "10.7.0.2");
         assert_eq!(parsed["ddi_status"], "ready");
         assert_eq!(parsed["ddi_message"], "Cached on device (~70 MB)");
         assert_eq!(parsed["reconnect_attempt"], 2);

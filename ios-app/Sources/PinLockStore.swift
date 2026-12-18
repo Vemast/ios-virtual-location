@@ -4,6 +4,7 @@ import MapKit
 import Observation
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
 @MainActor
 @Observable
@@ -29,6 +30,17 @@ final class PinLockStore {
     var sentVpnConfigs: Set<String> = []
     var lastPairingFeedback: PairingFeedback?
 
+    /// How a connection to the tunnel IP would be routed right now (see `TunnelPreflight`).
+    var tunnelRoute: TunnelRoute = .unknown
+    /// Set when a lock was refused because the loopback VPN is off; shows a fix-it callout.
+    var lockBlockedByTunnelOff = false
+    var lastPin: LastPin?
+    var notificationStatus: UNAuthorizationStatus = .notDetermined
+    var isTestingConnection = false
+    var connectionTestPassed: Bool?
+    /// The sideloader's provisioning profile; `nil` when the build has none (Simulator, TrollStore).
+    let signingProfile: ProvisioningProfileInfo?
+
     var isWaitingForRealFix = false
     var realLocationAccuracy: CLLocationAccuracy?
     var showRealFixRecoveryHint = false
@@ -43,12 +55,17 @@ final class PinLockStore {
     @ObservationIgnored let bonjour = BonjourDiscovery()
     @ObservationIgnored private let networkMonitor = NetworkMonitor()
     @ObservationIgnored private let clashConfigServer = LocalClashConfigServer()
+    @ObservationIgnored private let notifier = LockAlertNotifier()
+    @ObservationIgnored private var lockDropTracker = LockDropTracker()
+    @ObservationIgnored private var pendingLockTarget: (coordinate: CLLocationCoordinate2D, name: String?)?
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
 
     @ObservationIgnored private let favoritesKey = "pinlock.savedLocations.v1"
     @ObservationIgnored private let onboardingKey = "pinlock.hasSeenOnboarding.v1"
     @ObservationIgnored private let hideDisclaimersKey = "pinlock.hideStartupDisclaimers.v1"
     @ObservationIgnored private let vpnAppChoiceKey = "pinlock.vpnAppChoice.v1"
     @ObservationIgnored private let sentVpnConfigsKey = "pinlock.sentVpnConfigs.v1"
+    @ObservationIgnored private let lastPinKey = "pinlock.lastPin.v1"
     @ObservationIgnored private var lastResetAt: Date = .distantPast
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var geocodeTask: Task<Void, Never>?
@@ -56,11 +73,13 @@ final class PinLockStore {
     @ObservationIgnored private var isSceneActive = true
     @ObservationIgnored private var pollTick = 0
     @ObservationIgnored var isViewingDiagnostics = false
+    @ObservationIgnored var isViewingSetupCheck = false
 
     init() {
         hasSeenOnboarding = UserDefaults.standard.bool(forKey: onboardingKey)
         hideStartupDisclaimers = UserDefaults.standard.bool(forKey: hideDisclaimersKey)
         sentVpnConfigs = Set(UserDefaults.standard.stringArray(forKey: sentVpnConfigsKey) ?? [])
+        signingProfile = ProvisioningProfileInfo.loadEmbedded()
         UserDefaults.standard.removeObject(forKey: "pinlock.lastRealLocation.v1")
 
         // Keys and config live in private Application Support storage (not the Files app).
@@ -73,7 +92,9 @@ final class PinLockStore {
         ingestPushedPairingFileIfPresent(announce: false)
 
         loadFavorites()
+        loadLastPin()
         wireCallbacks()
+        observeTermination()
         keepAlive.requestLocationPermission()
         bonjour.start()
         networkMonitor.start()
@@ -92,6 +113,7 @@ final class PinLockStore {
             vpnAppChoice = status.use_internal_wg ? .wireguard : .clashMi
             UserDefaults.standard.set(vpnAppChoice.rawValue, forKey: vpnAppChoiceKey)
         }
+        refreshTunnelRoute()
     }
 
     var isLocked: Bool {
@@ -120,7 +142,14 @@ final class PinLockStore {
     }
 
     var needsSetupAttention: Bool {
-        !isReadyToLock || locationAuthStatus == .denied || locationAuthStatus == .restricted
+        !isReadyToLock
+            || locationAuthStatus == .denied
+            || locationAuthStatus == .restricted
+            || signingExpiresSoon
+    }
+
+    var signingExpiresSoon: Bool {
+        signingProfile?.expiresSoon() ?? false
     }
 
     var friendlyStatusTitle: String {
@@ -183,6 +212,9 @@ final class PinLockStore {
     }
 
     var friendlyErrorAdvice: String {
+        if tunnelRoute.vpnIsOff {
+            return "\(vpnAppChoice.shortName) is off. Turn on the PinLock profile in \(vpnAppChoice.shortName) and PinLock will reconnect."
+        }
         let raw = status.message.lowercased()
         if raw.contains("self-pairing")
             || raw.contains("no ios prompt")
@@ -302,6 +334,10 @@ final class PinLockStore {
     }
 
     func runPollingLoop() async {
+        await refreshNotificationStatus()
+        await scheduleSigningRemindersIfAllowed()
+        announceSigningExpiryIfNeeded()
+
         while !Task.isCancelled {
             let interval: Duration = isSceneActive ? .milliseconds(500) : .seconds(5)
             try? await Task.sleep(for: interval)
@@ -312,6 +348,11 @@ final class PinLockStore {
                 ingestPushedPairingFileIfPresent(announce: true)
             }
             refreshNow()
+            // The route check is a couple of local system calls; run it about once a second when it matters.
+            if (lockBlockedByTunnelOff || isLockActive || isViewingSetupCheck) && (!isSceneActive || pollTick % 2 == 0) {
+                refreshTunnelRoute()
+            }
+            evaluateLockDrop()
         }
     }
 
@@ -323,6 +364,7 @@ final class PinLockStore {
     }
 
     func handleSceneActive() {
+        Task { await refreshNotificationStatus() }
         ingestPushedPairingFileIfPresent(announce: true)
         keepAlive.requestLocationPermission()
         if isLockActive && status.state != "resetting" {
@@ -356,7 +398,15 @@ final class PinLockStore {
             ]
             keepAlive.setKeepAliveActive(keepAliveStates.contains(decoded.state))
 
+            if decoded.state == "locked", let lat = decoded.locked_lat, let lng = decoded.locked_lng {
+                recordLastPin(at: CLLocationCoordinate2D(latitude: lat, longitude: lng), isNewLock: prevState != "locked")
+            }
+
             if prevState != "locked" && decoded.state == "locked" {
+                if notificationStatus == .notDetermined {
+                    // Ask once a lock works, when "alert me if this drops" makes sense to the user.
+                    Task { await requestNotificationPermission() }
+                }
                 if !sentVpnConfigs.contains(vpnAppChoice.rawValue) {
                     sentVpnConfigs.insert(vpnAppChoice.rawValue)
                     UserDefaults.standard.set(Array(sentVpnConfigs), forKey: sentVpnConfigsKey)
@@ -563,7 +613,9 @@ final class PinLockStore {
         }
     }
 
-    func lockLocation(_ coord: CLLocationCoordinate2D) {
+    /// Locks GPS to `coord`. Unless `skipTunnelCheck` is set, first confirms the loopback VPN is on,
+    /// so the user gets an immediate, specific message instead of a timeout.
+    func lockLocation(_ coord: CLLocationCoordinate2D, skipTunnelCheck: Bool = false) {
         if !status.has_pairing_file {
             warningHaptic += 1
             showToast("Setup Required", subtitle: "Import PinLock.rppairing in Setup first", icon: "exclamationmark.circle.fill", style: .warning)
@@ -574,6 +626,23 @@ final class PinLockStore {
             showToast("Already Locked Here", subtitle: "GPS is already pinned to this spot", icon: "lock.fill", style: .success)
             return
         }
+
+        if !skipTunnelCheck {
+            refreshTunnelRoute()
+            if tunnelRoute.vpnIsOff {
+                lockBlockedByTunnelOff = true
+                errorHaptic += 1
+                showToast(
+                    "\(vpnAppChoice.shortName) Is Off",
+                    subtitle: "Turn on the PinLock profile, then lock again",
+                    icon: "exclamationmark.triangle.fill",
+                    style: .error
+                )
+                return
+            }
+        }
+        lockBlockedByTunnelOff = false
+        pendingLockTarget = (coord, selectedPlaceName)
 
         let wasLocked = isLocked
         selectionHaptic += 1
@@ -615,6 +684,9 @@ final class PinLockStore {
     }
 
     private func performReset(force: Bool) {
+        lockDropTracker.userRequestedReset()
+        notifier.clearLockStatus()
+        lockBlockedByTunnelOff = false
         realFixHintTask?.cancel()
         keepAlive.setKeepAliveActive(false)
         lastResetAt = Date()
@@ -970,6 +1042,194 @@ final class PinLockStore {
                 self.refreshNow()
             }
         }
+    }
+
+    // MARK: - Loopback VPN check
+
+    /// Re-checks whether traffic to the tunnel IP would go through the loopback VPN. Sends nothing.
+    @discardableResult
+    func refreshTunnelRoute() -> TunnelRoute {
+        let route = TunnelPreflight.currentRoute(
+            deviceIP: status.device_ip,
+            port: status.rp_port,
+            expectedClientIP: status.client_ip
+        )
+        if route != tunnelRoute {
+            tunnelRoute = route
+        }
+        if lockBlockedByTunnelOff && route.staysInsideTunnel {
+            lockBlockedByTunnelOff = false
+            if isSceneActive {
+                successHaptic += 1
+                showToast(
+                    "\(vpnAppChoice.shortName) Is On",
+                    subtitle: "Tap Lock Location Here to pin GPS",
+                    icon: "checkmark.circle.fill",
+                    style: .success
+                )
+            }
+        }
+        return route
+    }
+
+    /// URL that opens the selected VPN app, when it supports one and is installed.
+    var vpnAppURL: URL? {
+        guard vpnAppChoice == .clashMi,
+              let url = URL(string: "clashmi://"),
+              UIApplication.shared.canOpenURL(url)
+        else { return nil }
+        return url
+    }
+
+    /// Opens a TCP connection to the iPhone's Remote Pairing port through the tunnel. Only runs when the
+    /// connection would stay inside a VPN tunnel, so nothing is sent to the real network.
+    func testTunnelConnection() async {
+        guard refreshTunnelRoute().staysInsideTunnel else {
+            connectionTestPassed = nil
+            return
+        }
+        isTestingConnection = true
+        let reachable = await ConnectionProbe.canConnect(host: status.device_ip, port: status.rp_port)
+        isTestingConnection = false
+        connectionTestPassed = reachable
+    }
+
+    // MARK: - Last pin
+
+    func forgetLastPin() {
+        lastPin = nil
+        UserDefaults.standard.removeObject(forKey: lastPinKey)
+        selectionHaptic += 1
+        showToast("Removed Last Pin", icon: "trash", style: .info)
+    }
+
+    private func recordLastPin(at coordinate: CLLocationCoordinate2D, isNewLock: Bool) {
+        let knownName = pendingLockTarget.flatMap { target in
+            target.coordinate.isWithin(25, of: coordinate) ? target.name : nil
+        }
+        if var existing = lastPin, existing.coordinate.isWithin(25, of: coordinate) {
+            var changed = false
+            if existing.name == nil, let knownName {
+                existing.name = knownName
+                changed = true
+            }
+            if isNewLock {
+                existing.lockedAt = .now
+                changed = true
+            }
+            guard changed else { return }
+            lastPin = existing
+        } else {
+            lastPin = LastPin(
+                latitude: coordinate.latitude,
+                longitude: coordinate.longitude,
+                name: knownName,
+                lockedAt: .now
+            )
+        }
+        saveLastPin()
+    }
+
+    private func loadLastPin() {
+        guard let data = UserDefaults.standard.data(forKey: lastPinKey),
+              let decoded = try? JSONDecoder().decode(LastPin.self, from: data)
+        else { return }
+        lastPin = decoded
+    }
+
+    private func saveLastPin() {
+        guard let lastPin, let data = try? JSONEncoder().encode(lastPin) else { return }
+        UserDefaults.standard.set(data, forKey: lastPinKey)
+    }
+
+    // MARK: - Alerts
+
+    var canPostAlerts: Bool {
+        notificationStatus == .authorized || notificationStatus == .provisional || notificationStatus == .ephemeral
+    }
+
+    func refreshNotificationStatus() async {
+        let current = await notifier.authorizationStatus()
+        if current != notificationStatus {
+            notificationStatus = current
+        }
+    }
+
+    func requestNotificationPermission() async {
+        await notifier.requestAuthorization()
+        await refreshNotificationStatus()
+        await scheduleSigningRemindersIfAllowed()
+    }
+
+    private func scheduleSigningRemindersIfAllowed() async {
+        guard canPostAlerts, let signingProfile else { return }
+        await notifier.scheduleSigningReminders(expiresAt: signingProfile.expirationDate)
+    }
+
+    private func announceSigningExpiryIfNeeded() {
+        guard let signingProfile, signingProfile.expiresSoon(), signingProfile.timeRemaining() > 0 else { return }
+        warningHaptic += 1
+        showToast(
+            "PinLock Expires Soon",
+            subtitle: "It stops opening \(signingProfile.expirationDate.formatted(.relative(presentation: .named))). Re-sign it with your sideloader.",
+            icon: "clock.badge.exclamationmark",
+            style: .warning
+        )
+    }
+
+    private var lockLostMessage: String {
+        let vpn = vpnAppChoice.shortName
+        if tunnelRoute.vpnIsOff {
+            return "\(vpn) is off, so your iPhone is using real GPS. Turn \(vpn) back on, then open PinLock."
+        }
+        if status.state == "error" {
+            return "Your iPhone is using real GPS. Open PinLock to reconnect."
+        }
+        return "Your iPhone is using real GPS while PinLock reconnects."
+    }
+
+    private func evaluateLockDrop() {
+        guard let event = lockDropTracker.observe(state: status.state, at: .now, appIsActive: isSceneActive) else { return }
+        switch event {
+        case .dropped:
+            guard canPostAlerts else { return }
+            let body = lockLostMessage
+            Task { await notifier.postLockStatus(title: "Location Lock Lost", body: body) }
+        case .stopped:
+            guard canPostAlerts else { return }
+            Task {
+                await notifier.postLockStatus(
+                    title: "Location Lock Stopped",
+                    body: "Your iPhone is back on real GPS. Open PinLock to lock your location again."
+                )
+            }
+        case .restored:
+            notifier.clearLockStatus()
+            guard canPostAlerts, !isSceneActive else { return }
+            let place = lastPin?.displayName ?? "your pin"
+            Task { await notifier.postLockStatus(title: "Location Lock Restored", body: "Pinned to \(place).") }
+        }
+    }
+
+    private func observeTermination() {
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWillTerminate()
+            }
+        }
+    }
+
+    /// Swiping PinLock away ends the lock. Tell the user, since nothing on screen will.
+    private func handleWillTerminate() {
+        guard isLockActive, status.state != "resetting", canPostAlerts else { return }
+        notifier.postAppClosedBeforeExit(
+            title: "PinLock Was Closed",
+            body: "Your iPhone is back on real GPS. Open PinLock to lock your location again."
+        )
     }
 
     private func loadFavorites() {

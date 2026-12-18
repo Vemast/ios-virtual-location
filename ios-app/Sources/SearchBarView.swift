@@ -9,8 +9,11 @@ struct SearchBarView: View {
     @Binding var results: [MKMapItem]
     @Binding var isSearching: Bool
     @Binding var hasSearchedWithNoResults: Bool
+    /// Coordinates or a map link recognized in the query, shown as a single result.
+    let directMatch: LocationInput?
 
     let onSubmitSearch: () -> Void
+    let onSelectDirectMatch: () -> Void
     let onSelectSuggestion: (MKLocalSearchCompletion) -> Void
     let onSelectResult: (MKMapItem) -> Void
     let onClearQueryText: () -> Void
@@ -24,6 +27,7 @@ struct SearchBarView: View {
             || !results.isEmpty
             || !suggestions.isEmpty
             || hasSearchedWithNoResults
+            || directMatch != nil
     }
 
     var body: some View {
@@ -34,7 +38,7 @@ struct SearchBarView: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
 
-                    TextField("Search city, address, or landmark…", text: $query)
+                    TextField("Search place, coordinates, or link", text: $query)
                         .focused(isSearchFocused)
                         .textInputAutocapitalization(.words)
                         .autocorrectionDisabled()
@@ -80,12 +84,49 @@ struct SearchBarView: View {
 
             if !results.isEmpty {
                 searchResultsDropdown
+            } else if let directMatch {
+                directMatchRow(directMatch)
             } else if !suggestions.isEmpty {
                 autocompleteDropdown
             } else if hasSearchedWithNoResults {
                 emptyOrOfflineNotice
             }
         }
+    }
+
+    private func directMatchRow(_ match: LocationInput) -> some View {
+        let content = DirectMatchContent(match, isOnline: store.isOnline)
+        return Button(action: onSelectDirectMatch) {
+            HStack(alignment: .center, spacing: PinLockDesign.Spacing.small) {
+                Image(systemName: content.icon)
+                    .font(.title3)
+                    .foregroundStyle(content.isActionable ? .blue : .secondary)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(content.title)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(content.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: PinLockDesign.Layout.minTouchTarget, alignment: .leading)
+            .padding(.horizontal, PinLockDesign.Spacing.small)
+            .padding(.vertical, PinLockDesign.Spacing.xSmall)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!content.isActionable)
+        .pinLockGlassSurface(cornerRadius: PinLockDesign.Radius.control)
     }
 
     private var autocompleteDropdown: some View {
